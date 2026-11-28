@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Quotex OTC M1 Live Hybrid Dashboard."""
+"""Quotex OTC M1 Hybrid AI Scanner Dashboard."""
 
 import os
 import json
@@ -7,7 +7,7 @@ import time
 import threading
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse
 
 from candle_store import CandleStore, MultiFeed
 from scan import scan_all
@@ -15,373 +15,376 @@ from scan import scan_all
 HOST = "0.0.0.0"
 PORT = int(os.environ.get("PORT", "10000"))
 PERIOD = 60
-SCAN_INTERVAL = 15
-MIN_CANDLES = 0
+SCAN_INTERVAL = 3
+
+PAIRS = [
+    "ATOUSD_otc", "AUDCAD_otc", "AUDCHF_otc",
+    "AUDJPY_otc", "AUDNZD_otc", "AUDUSD_otc",
+    "AVAUSD_otc", "AXSUSD_otc", "BCHUSD_otc",
+    "BNBUSD_otc", "BRLUSD_otc", "BTCUSD_otc",
+    "CADCHF_otc", "CADJPY_otc", "CHFJPY_otc",
+    "DASUSD_otc", "DOTUSD_otc", "ETCUSD_otc",
+    "ETHUSD_otc", "EURAUD_otc", "EURCAD_otc",
+    "EURCHF_otc", "EURGBP_otc", "EURJPY_otc",
+    "EURNZD_otc", "EURUSD_otc", "GBPAUD_otc",
+    "GBPCAD_otc", "GBPCHF_otc", "GBPJPY_otc",
+    "GBPNZD_otc", "GBPUSD_otc", "LINUSD_otc",
+    "LTCUSD_otc", "NZDCAD_otc", "NZDCHF_otc",
+    "NZDJPY_otc", "NZDUSD_otc", "SOLUSD_otc",
+    "TONUSD_otc",
+]
 
 
 class ScannerApp:
     def __init__(self):
         self.store = CandleStore()
         self.feed = None
-        self.running = False
-        self.starting = False
-        self.connection = "DISCONNECTED"
-        self.lock = threading.RLock()
-        self.scan_worker = None
-        self.pairs = []
+        self.running = True
         self.results = []
         self.last_scan = None
         self.last_error = ""
-        self.message = "Dashboard starting..."
+        self.lock = threading.RLock()
 
-    def log(self, *args):
-        print(time.strftime("%H:%M:%S"), *args, flush=True)
-
-    def database_info(self):
+    def start_feed(self):
         try:
-            series = self.store.series(min_candles=0, periods=[PERIOD])
-            return {
-                "path": self.store.path,
-                "candles": self.store.total,
-                "ticks": self.store.tick_total,
-                "series": len(series),
-                "assets": len(self.store.assets),
-            }
-        except Exception as exc:
-            self.last_error = str(exc)
-            self.log("DATABASE ERROR:", repr(exc))
-            return {
-                "path": getattr(self.store, "path", ""),
-                "candles": 0, "ticks": 0, "series": 0, "assets": 0,
-            }
+            self.feed = MultiFeed(self.store, periods=[PERIOD])
+            self.feed.start(PAIRS)
+        except Exception:
+            self.last_error = traceback.format_exc()
 
-    @staticmethod
-    def extract_rows(data):
-        if isinstance(data, list):
-            return data
-        if isinstance(data, dict):
-            for key in ("signals", "results", "rows", "data"):
-                value = data.get(key)
-                if isinstance(value, list):
-                    return value
-        return []
-
-    def normalize_rows(self, rows):
-        output = []
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            item = dict(row)
-            action = str(item.get("action", item.get("signal", item.get("direction", "NEUTRAL")))).upper()
-            if action in ("BUY", "UP"):
-                action = "CALL"
-            elif action in ("SELL", "DOWN"):
-                action = "PUT"
-            elif action not in ("CALL", "PUT"):
-                action = "NEUTRAL"
-            item["action"] = action
-
-            # scan.py stores per-engine votes inside values.engine_votes.
-            # Expose them as engines so sensor_stats and the UI can read them.
-            values = item.get("values", {})
-            if not isinstance(item.get("engines"), dict):
-                votes = values.get("engine_votes", {}) if isinstance(values, dict) else {}
-                item["engines"] = votes if isinstance(votes, dict) else {}
-            output.append(item)
-        return output
-
-    def scan_once(self):
-        try:
-            db = self.database_info()
-            self.log("SCAN START:", "candles =", db["candles"], "series =", db["series"])
-            data = scan_all(
-                self.store, [PERIOD], engine="hybrid", top=200,
-                include_neutral=True, min_candles=MIN_CANDLES,
-                skip_dead=False,
-            )
-            rows = self.normalize_rows(self.extract_rows(data))
-            with self.lock:
-                self.results = rows
-                self.last_scan = time.strftime("%H:%M:%S", time.localtime())
-                self.message = (
-                    f"5-engine hybrid scanning: {len(rows)} results | "
-                    f"Database series: {db['series']}"
-                )
-            self.log("SCAN COMPLETE:", len(rows), "results")
-        except Exception as exc:
-            self.last_error = str(exc)
-            self.log("SCAN ERROR:", repr(exc))
-            traceback.print_exc()
-
-    def scan_loop(self):
-        while self.running:
-            self.scan_once()
-            for _ in range(SCAN_INTERVAL):
-                if not self.running:
-                    break
-                time.sleep(1)
-
-    def start(self):
-        with self.lock:
-            if self.running or self.starting:
-                return
-            self.starting = True
-            self.connection = "CONNECTING"
-            self.message = "Connecting MarketQX..."
-        try:
-            self.log("CONNECTING MARKETQX...")
-            feed = MultiFeed(
-                assets=None, periods=[PERIOD], store=self.store,
-                wait_instruments=75,
-            )
-            self.feed = feed
-            self.pairs = list(feed.assets)
-            self.running = True
-            self.starting = False
-            self.connection = "CONNECTED"
-            self.log("MARKETQX CONNECTED:", len(self.pairs), "pairs")
-            self.scan_worker = threading.Thread(
-                target=self.scan_loop, daemon=True, name="scanner-loop"
-            )
-            self.scan_worker.start()
-            self.message = "Live feed connected. Scanner running."
-        except Exception as exc:
-            self.running = False
-            self.starting = False
-            self.connection = "ERROR"
-            self.last_error = str(exc)
-            self.message = str(exc)
-            self.log("START ERROR:", repr(exc))
-            traceback.print_exc()
-
-    def stop(self):
-        with self.lock:
-            self.running = False
-            self.starting = False
-            self.connection = "STOPPED"
-            self.message = "Scanner stopped"
-        if self.feed:
+    def scan(self):
+        while True:
             try:
-                self.feed.close()
-            except Exception as exc:
-                self.log("FEED CLOSE ERROR:", repr(exc))
-            self.feed = None
-        self.log("SCANNER STOPPED")
+                if self.running:
+                    rows = scan_all(
+                        self.store,
+                        periods=[PERIOD],
+                        engine="hybrid",
+                    )
+                    with self.lock:
+                        self.results = rows or []
+                        self.last_scan = time.time()
+                        self.last_error = ""
+            except Exception:
+                self.last_error = traceback.format_exc()
 
-    def sensor_stats(self):
-        total = ready = up = down = 0
-        for row in self.results:
-            engines = row.get("engines", {})
-            if not isinstance(engines, dict):
-                continue
-            sensor = engines.get("ai_sensor", engines.get("AI_SENSOR", {}))
-            if not isinstance(sensor, dict):
-                continue
-            action = str(sensor.get("action", sensor.get("signal", "WAIT"))).upper()
-            total += 1
-            if action in ("CALL", "PUT", "UP", "DOWN", "BUY", "SELL"):
-                ready += 1
-                if action in ("CALL", "UP", "BUY"):
-                    up += 1
-                else:
-                    down += 1
-        return {
-            "total": total, "ready": ready, "up": up, "down": down,
-            "status": "READY" if ready else "WAITING",
-        }
+            time.sleep(SCAN_INTERVAL)
 
     def state(self):
-        db = self.database_info()
         with self.lock:
-            sensor = self.sensor_stats()
-            try:
-                feed_status = self.feed.status() if self.feed else {}
-            except Exception:
-                feed_status = {}
-            return {
-                "running": self.running,
-                "connection": self.connection,
-                "message": self.message,
-                "pairs": self.pairs,
-                "pair_count": len(self.pairs),
-                "results": self.results,
-                "result_count": len(self.results),
-                "last_scan": self.last_scan,
-                "server_time": time.time(),
-                "database_path": db["path"],
-                "database_candles": db["candles"],
-                "database_ticks": db["ticks"],
-                "database_series": db["series"],
-                "database_assets": db["assets"],
-                "last_error": self.last_error,
-                "ai_sensor_ready": sensor["ready"],
-                "ai_sensor_total": sensor["total"],
-                "ai_sensor_up": sensor["up"],
-                "ai_sensor_down": sensor["down"],
-                "ai_sensor_status": sensor["status"],
-                "feed_status": feed_status,
-            }
+            rows = list(self.results)
 
-    def analyze_pair(self, pair):
-        pair = str(pair).strip()
-        if not pair:
-            return {"error": "Pair required"}
-        candles = self.store.get_candles(pair, PERIOD, 200)
-        if not candles:
-            return {
-                "pair": pair, "action": "NEUTRAL",
-                "message": "No closed candles available", "candles": 0,
-            }
+        candles = 0
+        ticks = 0
+
         try:
-            data = scan_all(
-                self.store, [PERIOD], engine="hybrid", top=200,
-                include_neutral=True, min_candles=MIN_CANDLES,
-                skip_dead=False,
+            candles = self.store.count_candles()
+        except Exception:
+            pass
+
+        try:
+            ticks = self.store.count_ticks()
+        except Exception:
+            pass
+
+        up = down = ready = 0
+        signals = []
+
+        for row in rows:
+            values = row.get("values") or {}
+            engines = values.get("engine_votes") or {}
+            sensor = engines.get("ai_sensor") or {}
+
+            sensor_action = str(
+                sensor.get("action", "WAIT")
+            ).upper()
+
+            if sensor_action in ("CALL", "UP"):
+                up += 1
+                ready += 1
+            elif sensor_action in ("PUT", "DOWN"):
+                down += 1
+                ready += 1
+
+            action = str(
+                row.get("action")
+                or row.get("signal")
+                or "WAIT"
+            ).upper()
+
+            if action in ("CALL", "UP"):
+                action = "UP"
+            elif action in ("PUT", "DOWN"):
+                action = "DOWN"
+            else:
+                action = "WAIT"
+
+            confidence = float(row.get("confidence") or 0)
+
+            if confidence <= 1:
+                confidence *= 100
+
+            sensor_confidence = float(
+                sensor.get("confidence") or 0
             )
-            rows = self.normalize_rows(self.extract_rows(data))
-            for row in rows:
-                symbol = str(row.get("asset", row.get("pair", row.get("symbol", ""))))
-                if symbol == pair:
-                    return row
-            return {
-                "pair": pair, "action": "NEUTRAL",
-                "candles": len(candles), "message": "No signal returned",
-            }
-        except Exception as exc:
-            return {"pair": pair, "action": "ERROR", "error": str(exc)}
+
+            if sensor_confidence <= 1:
+                sensor_confidence *= 100
+
+            signals.append({
+                "pair": row.get("pair") or row.get("symbol", "?"),
+                "signal": action,
+                "confidence": round(confidence, 1),
+                "sensor": sensor_action,
+                "sensor_confidence": round(sensor_confidence, 1),
+            })
+
+        return {
+            "running": self.running,
+            "connection": "CONNECTED" if self.feed else "STARTING",
+            "timeframe": "M1",
+            "pairs": PAIRS,
+            "pair_count": len(PAIRS),
+            "candles": candles,
+            "ticks": ticks,
+            "results": len(signals),
+            "up": up,
+            "down": down,
+            "ready": ready,
+            "last_scan": self.last_scan,
+            "signals": signals,
+            "error": self.last_error[-1500:],
+        }
 
 
 app = ScannerApp()
 
-PAGE = r"""<!DOCTYPE html>
-<html lang="en">
+HTML = r"""
+<!DOCTYPE html>
+<html>
 <head>
-<meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Quotex OTC AI Scanner</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#0b1020;color:#edf2ff;font-family:Arial,sans-serif}
-header{padding:18px;background:#121a30;border-bottom:1px solid #293958}h1{font-size:21px;margin:0}
-main{max-width:1200px;margin:auto;padding:14px}.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
-.card{background:#151f36;border:1px solid #293958;border-radius:12px;padding:14px;margin-bottom:12px}
-.label{font-size:12px;color:#9cabc9}.value{font-size:22px;font-weight:bold;margin-top:7px}
-.green{color:#38df9b}.red{color:#ff657d}.yellow{color:#ffd166}
-button{background:#263957;color:white;border:1px solid #40577e;padding:11px 15px;border-radius:8px;margin:4px}
-input{width:100%;background:#0b1020;color:white;border:1px solid #40577e;padding:12px;border-radius:8px}
-table{width:100%;border-collapse:collapse;font-size:12px}th,td{padding:10px 6px;border-bottom:1px solid #293958;text-align:left}
-th{color:#9cabc9}#pairs{max-height:180px;overflow-y:auto;overflow-wrap:anywhere;line-height:1.8;font-size:12px}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;color:#b9c9e8}
-@media(max-width:500px){.grid{grid-template-columns:1fr 1fr}.value{font-size:19px}}
-</style></head>
-<body><header><h1>⚡ QUOTEX OTC AI SCANNER</h1><div class="label">LIVE M1 • 5 ENGINE HYBRID</div></header>
-<main>
-<div class="card"><div class="label">CONNECTION</div><div class="value" id="status">CONNECTING</div>
-<div class="label" id="message">Starting...</div><button onclick="startScanner()">START</button>
-<button onclick="stopScanner()">STOP</button><button onclick="refresh()">REFRESH</button></div>
-<div class="grid">
-<div class="card"><div class="label">OTC PAIRS</div><div class="value" id="pairCount">0</div></div>
-<div class="card"><div class="label">DATABASE SERIES</div><div class="value" id="seriesCount">0</div></div>
-<div class="card"><div class="label">SAVED CANDLES</div><div class="value" id="candleCount">0</div></div>
-<div class="card"><div class="label">SAVED TICKS</div><div class="value" id="tickCount">0</div></div>
-<div class="card"><div class="label">SIGNAL RESULTS</div><div class="value" id="resultCount">0</div></div>
-<div class="card"><div class="label">LAST SCAN</div><div class="value" id="lastScan">--</div></div></div>
-<div class="card"><div class="label">AI SENSOR STATUS</div><div class="value yellow" id="aiStatus">WAITING</div>
-<div class="label" id="aiDetails">UP: 0 | DOWN: 0 | READY: 0</div></div>
-<div class="card"><h3>OTC PAIRS</h3><div id="pairs">Loading...</div></div>
-<div class="card"><h3>HYBRID SIGNALS</h3><table><thead><tr><th>PAIR</th><th>SIGNAL</th><th>CONFIDENCE</th><th>AI SENSOR</th><th>VIEW</th></tr></thead>
-<tbody id="results"><tr><td colspan="5">Waiting...</td></tr></tbody></table></div>
-<div class="card"><h3>PAIR ANALYSIS</h3><input id="pairInput" placeholder="Example: EURUSD_otc">
-<button onclick="analyzePair()">ANALYZE</button><pre id="analysis">Enter a pair.</pre></div>
-<div class="card"><h3>DATABASE DIAGNOSTICS</h3><pre id="diagnostics">Loading...</pre></div>
-</main>
+*{box-sizing:border-box}
+body{margin:0;background:#080d18;color:#eaf1ff;
+font-family:Arial,sans-serif;padding:15px}
+header{text-align:center;padding:15px 5px}
+h1{font-size:25px;color:#00e5ff;margin:5px}
+.sub{color:#8293ad;font-size:12px}
+.stats{display:grid;grid-template-columns:repeat(2,1fr);
+gap:10px;margin:15px 0}
+.card{background:#111c2e;border:1px solid #24354d;
+border-radius:12px;padding:15px}
+.card small{color:#8ca0bd}
+.number{font-size:27px;font-weight:bold;margin-top:8px}
+.green{color:#00e69a}
+.red{color:#ff526c}
+.cyan{color:#00d9ff}
+.buttons{display:flex;gap:10px;margin:15px 0}
+button{flex:1;padding:13px;border:0;border-radius:9px;
+font-weight:bold;background:#00c9e8;color:#06101c}
+button.stop{background:#ff526c;color:white}
+.panel{background:#111c2e;border-radius:12px;
+padding:15px;margin:13px 0;border:1px solid #24354d}
+.status{font-size:18px;font-weight:bold;margin:8px 0}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:12px 7px;
+border-bottom:1px solid #26364d}
+th{color:#8fa6c4}
+.up{color:#00e69a;font-weight:bold}
+.down{color:#ff526c;font-weight:bold}
+.wait{color:#ffc857;font-weight:bold}
+.pairs{display:grid;grid-template-columns:repeat(2,1fr);
+gap:7px;font-size:12px;color:#9fb1ca}
+.pair{background:#0b1423;padding:9px;border-radius:6px}
+#error{color:#ff6377;white-space:pre-wrap;font-size:11px}
+.table-wrap{overflow-x:auto}
+</style>
+</head>
+<body>
+
+<header>
+<h1>QUOTEX OTC AI SCANNER</h1>
+<div class="sub">LIVE M1 • 5 ENGINE HYBRID • AI SENSOR</div>
+<div id="connection" class="status green">CONNECTING...</div>
+</header>
+
+<div class="buttons">
+<button onclick="control('start')">START</button>
+<button class="stop" onclick="control('stop')">STOP</button>
+<button onclick="loadData()">REFRESH</button>
+</div>
+
+<div class="stats">
+<div class="card"><small>OTC PAIRS</small>
+<div class="number cyan" id="pairs">0</div></div>
+<div class="card"><small>SAVED CANDLES</small>
+<div class="number" id="candles">0</div></div>
+<div class="card"><small>SAVED TICKS</small>
+<div class="number" id="ticks">0</div></div>
+<div class="card"><small>SIGNAL RESULTS</small>
+<div class="number cyan" id="results">0</div></div>
+</div>
+
+<div class="panel">
+<b>AI SENSOR STATUS</b>
+<div class="status" id="sensor">WAITING</div>
+<div id="sensorCount">UP: 0 | DOWN: 0 | READY: 0</div>
+</div>
+
+<div class="panel">
+<b>HYBRID SIGNALS — M1</b>
+<div class="table-wrap">
+<table>
+<thead><tr>
+<th>PAIR</th><th>SIGNAL</th>
+<th>CONFIDENCE</th><th>AI SENSOR</th>
+</tr></thead>
+<tbody id="signals">
+<tr><td colspan="4">Waiting for data...</td></tr>
+</tbody>
+</table>
+</div>
+</div>
+
+<div class="panel">
+<b>OTC PAIRS</b>
+<div class="pairs" id="pairList"></div>
+</div>
+
+<div class="panel">
+<b>LAST SCAN</b>
+<div id="lastScan">Waiting...</div>
+</div>
+
+<div class="panel">
+<b>ERROR LOG</b>
+<div id="error">No errors</div>
+</div>
+
 <script>
-async function api(url){const r=await fetch(url,{cache:"no-store"});if(!r.ok)throw new Error("HTTP "+r.status);return await r.json()}
-function safe(v){return String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#039;"}[c]))}
-function cls(s){return s==="CALL"||s==="UP"?"green":s==="PUT"||s==="DOWN"?"red":"yellow"}
-function pairOf(r){return r.asset||r.pair||r.symbol||""}
-function sensorOf(r){const e=r.engines||{};return e.ai_sensor||e.AI_SENSOR||{}}
-function renderResults(rows){const b=document.getElementById("results");if(!rows||!rows.length){b.innerHTML='<tr><td colspan="5">No signals yet. Waiting for candle data...</td></tr>';return}
-b.innerHTML=rows.map(r=>{const p=pairOf(r),s=String(r.action||"NEUTRAL").toUpperCase(),c=r.confidence??r.score??"--",a=sensorOf(r),as=String(a.action||"WAIT").toUpperCase(),ac=a.confidence;
-return `<tr><td>${safe(p)}</td><td class="${cls(s)}">${safe(s)}</td><td>${safe(typeof c==="number"?(c<=1?(c*100).toFixed(1)+"%":c.toFixed(1)+"%"):c)}</td><td class="${cls(as)}">${safe(as)}${ac==null?"":" "+safe(ac)+"%"}</td><td><button onclick="quickAnalyze('${safe(p)}')">VIEW</button></td></tr>`}).join("")}
-async function refresh(){try{const d=await api("/api/state");
-document.getElementById("status").textContent=d.connection||"UNKNOWN";document.getElementById("message").textContent=d.message||"";
-document.getElementById("pairCount").textContent=d.pair_count??0;document.getElementById("seriesCount").textContent=d.database_series??0;
-document.getElementById("candleCount").textContent=d.database_candles??0;document.getElementById("tickCount").textContent=d.database_ticks??0;
-document.getElementById("resultCount").textContent=d.result_count??0;document.getElementById("lastScan").textContent=d.last_scan||"--";
-document.getElementById("aiStatus").textContent=d.ai_sensor_status||"WAITING";
-document.getElementById("aiDetails").textContent="UP: "+(d.ai_sensor_up||0)+" | DOWN: "+(d.ai_sensor_down||0)+" | READY: "+(d.ai_sensor_ready||0);
-document.getElementById("pairs").textContent=(d.pairs||[]).join(" • ");renderResults(d.results||[]);
-document.getElementById("diagnostics").textContent="Database: "+(d.database_path||"--")+"\nCandles: "+(d.database_candles??0)+"\nTicks: "+(d.database_ticks??0)+"\nSeries: "+(d.database_series??0)+"\nAssets: "+(d.database_assets??0)+"\nFeed: "+JSON.stringify(d.feed_status||{},null,2)+"\nLast error: "+(d.last_error||"None");
-}catch(e){document.getElementById("status").textContent="API ERROR";document.getElementById("message").textContent=e.message}}
-async function startScanner(){try{await api("/api/start");setTimeout(refresh,1000)}catch(e){alert(e.message)}}
-async function stopScanner(){try{await api("/api/stop");await refresh()}catch(e){alert(e.message)}}
-async function quickAnalyze(p){document.getElementById("pairInput").value=p;await analyzePair()}
-async function analyzePair(){const p=document.getElementById("pairInput").value.trim();if(!p){alert("Enter pair name");return}
-document.getElementById("analysis").textContent="Analyzing...";try{const d=await api("/api/analyze?pair="+encodeURIComponent(p));document.getElementById("analysis").textContent=JSON.stringify(d,null,2)}catch(e){document.getElementById("analysis").textContent=e.message}}
-refresh();setInterval(refresh,3000);
-</script></body></html>"""
+async function loadData(){
+ try{
+  const r=await fetch('/api/state',{cache:'no-store'});
+  const d=await r.json();
+
+  document.getElementById('connection').textContent=
+    d.connection+' • '+(d.running?'RUNNING':'STOPPED');
+
+  document.getElementById('pairs').textContent=d.pair_count;
+  document.getElementById('candles').textContent=d.candles;
+  document.getElementById('ticks').textContent=d.ticks;
+  document.getElementById('results').textContent=d.results;
+
+  document.getElementById('sensorCount').textContent=
+    `UP: ${d.up} | DOWN: ${d.down} | READY: ${d.ready}`;
+
+  document.getElementById('sensor').textContent=
+    d.ready>0?'AI SENSOR ACTIVE':'WAITING FOR CANDLE DATA';
+
+  document.getElementById('sensor').className=
+    'status '+(d.ready>0?'green':'wait');
+
+  document.getElementById('pairList').innerHTML=
+    d.pairs.map(p=>`<div class="pair">${p}</div>`).join('');
+
+  document.getElementById('signals').innerHTML=
+    d.signals.length?d.signals.map(s=>{
+      let cls=s.signal==='UP'?'up':
+              s.signal==='DOWN'?'down':'wait';
+      return `<tr>
+      <td>${s.pair}</td>
+      <td class="${cls}">${s.signal}</td>
+      <td>${s.confidence.toFixed(1)}%</td>
+      <td>${s.sensor} (${s.sensor_confidence.toFixed(1)}%)</td>
+      </tr>`;
+    }).join('') :
+    '<tr><td colspan="4">No signals yet. Waiting for candle data...</td></tr>';
+
+  document.getElementById('lastScan').textContent=
+    d.last_scan?
+    new Date(d.last_scan*1000).toLocaleTimeString():'Waiting...';
+
+  document.getElementById('error').textContent=
+    d.error||'No errors';
+
+ }catch(e){
+  document.getElementById('connection').textContent=
+    'CONNECTION ERROR';
+ }
+}
+
+async function control(action){
+ try{
+  await fetch('/api/'+action,{method:'POST'});
+  loadData();
+ }catch(e){}
+}
+
+loadData();
+setInterval(loadData,3000);
+</script>
+</body>
+</html>
+"""
 
 
-class DashboardHandler(BaseHTTPRequestHandler):
-    def log_message(self, fmt, *args):
-        print("[HTTP]", fmt % args, flush=True)
+class Handler(BaseHTTPRequestHandler):
 
-    def send_json(self, data, status=200):
-        body = json.dumps(data, default=str).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+    def send_data(self, data, content_type="application/json"):
+        body = (
+            data.encode()
+            if isinstance(data, str)
+            else json.dumps(data).encode()
+        )
 
-    def send_html(self, html):
-        body = html.encode("utf-8")
         self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
     def do_GET(self):
-        parsed = urlparse(self.path)
-        path = parsed.path
+        path = urlparse(self.path).path
+
         if path in ("/", "/index.html"):
-            self.send_html(PAGE)
-        elif path in ("/api/state", "/apl/state"):
-            self.send_json(app.state())
-        elif path == "/api/start":
-            threading.Thread(target=app.start, daemon=True).start()
-            self.send_json({"ok": True, "message": "Start requested"})
-        elif path == "/api/stop":
-            app.stop()
-            self.send_json({"ok": True, "message": "Scanner stopped"})
-        elif path == "/api/analyze":
-            pair = parse_qs(parsed.query).get("pair", [""])[0]
-            self.send_json(app.analyze_pair(pair))
-        elif path == "/health":
-            self.send_json({"ok": True, "time": time.time()})
-        else:
-            self.send_json({"error": "Not found"}, 404)
+            return self.send_data(HTML, "text/html; charset=utf-8")
+
+        if path == "/api/state":
+            return self.send_data(app.state())
+
+        self.send_error(404)
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+
+        if path == "/api/start":
+            app.running = True
+            return self.send_data({"ok": True})
+
+        if path == "/api/stop":
+            app.running = False
+            return self.send_data({"ok": True})
+
+        self.send_error(404)
+
+    def log_message(self, fmt, *args):
+        print("[HTTP]", fmt % args)
 
 
 def main():
-    print("QUOTEX OTC DASHBOARD STARTING", flush=True)
+    app.start_feed()
+
     threading.Thread(
-        target=app.start, daemon=True, name="marketqx-startup"
+        target=app.scan,
+        daemon=True,
     ).start()
-    server = ThreadingHTTPServer((HOST, PORT), DashboardHandler)
-    server.daemon_threads = True
-    print("DASHBOARD LISTENING:", PORT, flush=True)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        app.stop()
-        server.server_close()
-        app.store.close()
+
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    print(f"Dashboard running on {HOST}:{PORT}")
+    server.serve_forever()
 
 
 if __name__ == "__main__":
