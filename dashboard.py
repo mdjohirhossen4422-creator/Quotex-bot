@@ -64,20 +64,69 @@ class ScannerApp:
         self.lock = threading.RLock()
 
     def start_feed(self):
+        """Discover available OTC instruments instead of relying on a fixed symbol list."""
         try:
-            self.feed = MultiFeed(assets=PAIRS, periods=[PERIOD], store=self.store)
-            self.feed_assets = list(getattr(self.feed, "assets", []) or [])
+            print("FEED CONNECTING | discovering OTC instruments...", flush=True)
+            candidate = MultiFeed(
+                assets=None,
+                periods=[PERIOD],
+                store=self.store,
+                wait_instruments=20,
+                verbose=False,
+            )
+            assets = list(getattr(candidate, "assets", []) or [])
+            if not assets:
+                candidate.close()
+                raise RuntimeError("Feed connected but returned zero OTC instruments")
+
+            with self.lock:
+                old_feed = self.feed
+                self.feed = candidate
+                self.feed_assets = assets
+                self.last_error = ""
+
+            if old_feed is not None:
+                try:
+                    old_feed.close()
+                except Exception:
+                    pass
+
             print(
-                "FEED STARTED | selected assets:",
-                len(self.feed_assets),
-                "| periods:",
-                [PERIOD],
+                "FEED READY | discovered instruments:",
+                len(getattr(candidate, "instruments", {}) or {}),
+                "| OTC subscribed:", len(assets),
+                "| periods:", [PERIOD],
                 flush=True,
             )
+            return True
         except Exception:
+            detail = traceback.format_exc()
             with self.lock:
-                self.last_error = traceback.format_exc()
-            print(self.last_error, flush=True)
+                self.last_error = detail
+                self.feed = None
+                self.feed_assets = []
+            print("FEED CONNECT FAILED:\n" + detail, flush=True)
+            return False
+
+    def feed_loop(self):
+        """Retry the market feed periodically if startup or network connection fails."""
+        while True:
+            with self.lock:
+                current = self.feed
+            healthy = False
+            if current is not None:
+                try:
+                    status = current.status() or {}
+                    qx = getattr(current, "qx", None)
+                    healthy = bool(
+                        status.get("connected")
+                        and getattr(qx, "connected", False)
+                    )
+                except Exception:
+                    healthy = False
+            if not healthy:
+                self.start_feed()
+            time.sleep(30)
 
     def _scan_once(self):
         report = scan_all(
@@ -142,6 +191,11 @@ class ScannerApp:
         if self.feed is not None:
             try:
                 feed_status = self.feed.status() or {}
+                qx = getattr(self.feed, "qx", None)
+                feed_status["connected"] = bool(
+                    feed_status.get("connected")
+                    and getattr(qx, "connected", False)
+                )
             except Exception as exc:
                 error = (error + "\n" + repr(exc)).strip()
 
@@ -542,8 +596,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    app.start_feed()
+    # Serve the dashboard immediately; the market feed connects/retries in background.
     threading.Thread(target=app.scan_loop, daemon=True, name="scanner").start()
+    threading.Thread(target=app.feed_loop, daemon=True, name="market-feed").start()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"OTC AI Dashboard running on {HOST}:{PORT}", flush=True)
     try:
