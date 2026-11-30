@@ -1,11 +1,16 @@
-"""Quotex OTC live M1 candle store."""
+"""Quotex OTC live M1 candle store.
+
+Builds OHLC candles directly from live MarketQX ticks.
+Candle format: [timestamp, open, close, high, low]
+"""
 
 import os
+import math
 import sqlite3
 import threading
 from pathlib import Path
 
-from market_qx_candles import MarketQX, CandleBuilder
+from market_qx_candles import MarketQX
 
 try:
     from provenance import FEED_ID, classify_source
@@ -18,13 +23,11 @@ except ImportError:
 
 PERIODS = [60]
 TIMEFRAMES = [(60, "1m")]
-
 DB_PATH = os.environ.get("CANDLE_DB", "data/candles.db")
 
 
 def is_otc(symbol, info=None):
     info = info or {}
-
     return (
         str(symbol).lower().endswith("_otc")
         or "otc" in str(info.get("type", "")).lower()
@@ -34,16 +37,14 @@ def is_otc(symbol, info=None):
 
 def otc_assets(instruments):
     return sorted(
-        symbol
-        for symbol, info in instruments.items()
+        symbol for symbol, info in instruments.items()
         if is_otc(symbol, info)
     )
 
 
 def asset_catalog(instruments, assets=None):
     selected = (
-        list(assets)
-        if assets is not None
+        list(assets) if assets is not None
         else otc_assets(instruments)
     )
 
@@ -56,10 +57,7 @@ def asset_catalog(instruments, assets=None):
         groups.setdefault(category, []).append(symbol)
 
     return [
-        {
-            "type": category,
-            "symbols": sorted(symbols),
-        }
+        {"type": category, "symbols": sorted(symbols)}
         for category, symbols in sorted(groups.items())
     ]
 
@@ -68,10 +66,8 @@ class CandleStore:
 
     def __init__(self, path=DB_PATH):
         self.path = str(path)
-
         Path(self.path).parent.mkdir(
-            parents=True,
-            exist_ok=True,
+            parents=True, exist_ok=True
         )
 
         self.lock = threading.RLock()
@@ -140,10 +136,21 @@ class CandleStore:
         )
 
     def save_candle(self, asset, period, candle):
+        if not candle or len(candle) < 5:
+            return False
+
         ts, open_, close, high, low = candle
 
-        asset = str(asset)
-        source = str(classify_source(asset))
+        values = [
+            float(open_), float(close),
+            float(high), float(low)
+        ]
+
+        if not all(math.isfinite(v) for v in values):
+            return False
+
+        if min(values) <= 0:
+            return False
 
         with self.lock:
             self.db.execute("""
@@ -154,18 +161,20 @@ class CandleStore:
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
-                asset,
+                str(asset),
                 int(period),
                 int(ts),
-                float(open_),
-                float(close),
-                float(high),
-                float(low),
-                source,
+                values[0],
+                values[1],
+                values[2],
+                values[3],
+                str(classify_source(asset)),
                 str(FEED_ID),
             ))
 
             self.db.commit()
+
+        return True
 
     def add_tick(self, asset, ts, price):
         with self.lock:
@@ -177,7 +186,6 @@ class CandleStore:
                 float(ts),
                 float(price),
             ))
-
             self.db.commit()
 
     def get_candles(self, asset, period=60, limit=200):
@@ -220,9 +228,7 @@ class CandleStore:
                         HAVING COUNT(*) >= ?
                         ORDER BY asset, period
                     """
-
                     params = periods + [int(min_candles)]
-
                 else:
                     query = """
                         SELECT asset, period
@@ -231,12 +237,10 @@ class CandleStore:
                         HAVING COUNT(*) >= ?
                         ORDER BY asset, period
                     """
-
                     params = [int(min_candles)]
 
                 rows = self.db.execute(
-                    query,
-                    params,
+                    query, params
                 ).fetchall()
 
             return [
@@ -245,11 +249,7 @@ class CandleStore:
             ]
 
         except Exception as exc:
-            print(
-                "SERIES QUERY ERROR:",
-                repr(exc),
-                flush=True,
-            )
+            print("SERIES QUERY ERROR:", repr(exc), flush=True)
             return []
 
     def load(self, asset, period=60, limit=5000):
@@ -259,8 +259,7 @@ class CandleStore:
         with self.lock:
             rows = self.db.execute("""
                 SELECT DISTINCT asset
-                FROM candles
-                ORDER BY asset
+                FROM candles ORDER BY asset
             """).fetchall()
 
         return [row[0] for row in rows]
@@ -309,25 +308,30 @@ class MultiFeed:
         self.store = store or CandleStore()
         self.periods = list(periods or PERIODS)
 
+        if not self.periods:
+            raise ValueError("At least one timeframe is required")
+
         self.closed = False
         self.last_tick = {}
         self.tick_count = 0
         self.error_count = 0
         self.followed_count = 0
 
-        if not self.periods:
-            raise ValueError("At least one timeframe is required")
+        self.lock = threading.RLock()
+
+        # Current unfinished candle for every asset/timeframe.
+        # Format: [timestamp, open, close, high, low]
+        self.forming = {}
 
         self.qx = None
         self.instruments = {}
         self.assets = []
-        self.builders = {}
 
         try:
             self.qx = MarketQX(
-                verbose=verbose,
+                verbose=verbose
             ).connect(
-                wait_instruments=wait_instruments,
+                wait_instruments=wait_instruments
             )
 
             self.instruments = self.qx.instruments or {}
@@ -346,18 +350,8 @@ class MultiFeed:
                 )
 
             for asset in self.assets:
-                self.builders[asset] = {}
-
                 for period in self.periods:
-                    builder = CandleBuilder(
-                        period,
-                        on_closed=(
-                            lambda candle, a=asset, p=period:
-                            self._save_closed(a, p, candle)
-                        ),
-                    )
-
-                    self.builders[asset][period] = builder
+                    self.forming[(asset, period)] = None
 
             self.qx.on_tick(self._on_tick)
 
@@ -365,12 +359,8 @@ class MultiFeed:
 
             for asset in self.assets:
                 try:
-                    self.qx.follow(
-                        asset,
-                        self.periods[0],
-                    )
+                    self.qx.follow(asset, self.periods[0])
                     followed += 1
-
                 except Exception as exc:
                     print(
                         "FOLLOW ERROR:",
@@ -403,23 +393,18 @@ class MultiFeed:
 
     def _save_closed(self, asset, period, candle):
         try:
-            self.store.save_candle(
-                asset,
-                period,
-                candle,
-            )
-
-            print(
-                "CANDLE SAVED:",
-                asset,
-                period,
-                candle[0],
-                flush=True,
-            )
-
+            if self.store.save_candle(
+                asset, period, candle
+            ):
+                print(
+                    "CANDLE SAVED:",
+                    asset,
+                    period,
+                    candle[0],
+                    flush=True,
+                )
         except Exception as exc:
             self.error_count += 1
-
             print(
                 "CANDLE SAVE ERROR:",
                 repr(exc),
@@ -427,35 +412,83 @@ class MultiFeed:
             )
 
     def _on_tick(self, asset, ts, price, direction=0):
-        if self.closed or asset not in self.builders:
+        if self.closed or asset not in self.assets:
             return
 
         try:
             ts = float(ts)
             price = float(price)
 
+            # Convert milliseconds to seconds.
             if ts > 100000000000:
                 ts /= 1000.0
 
-            if price <= 0:
+            if (
+                not math.isfinite(ts)
+                or not math.isfinite(price)
+                or ts <= 0
+                or price <= 0
+            ):
                 return
 
-            previous = self.last_tick.get(asset)
+            with self.lock:
+                previous = self.last_tick.get(asset)
 
-            if previous and ts < previous[0]:
-                return
+                # Ignore older ticks.
+                if previous and ts < previous[0]:
+                    return
 
-            self.last_tick[asset] = (ts, price)
-            self.tick_count += 1
+                self.last_tick[asset] = (ts, price)
+                self.tick_count += 1
 
-            self.store.add_tick(asset, ts, price)
+                self.store.add_tick(asset, ts, price)
 
-            for period, builder in self.builders[asset].items():
-                builder.add(ts, price)
+                for period in self.periods:
+                    bucket = int(ts // period) * period
+                    key = (asset, period)
+                    current = self.forming.get(key)
+
+                    if current is None:
+                        self.forming[key] = [
+                            bucket,
+                            price,
+                            price,
+                            price,
+                            price,
+                        ]
+                        continue
+
+                    old_bucket = int(current[0])
+
+                    if bucket == old_bucket:
+                        # Update current candle.
+                        current[2] = price
+                        current[3] = max(current[3], price)
+                        current[4] = min(current[4], price)
+
+                    elif bucket > old_bucket:
+                        # A new period started: save previous candle.
+                        closed_candle = list(current)
+
+                        self._save_closed(
+                            asset,
+                            period,
+                            closed_candle,
+                        )
+
+                        # Start the new candle.
+                        self.forming[key] = [
+                            bucket,
+                            price,
+                            price,
+                            price,
+                            price,
+                        ]
+
+                    # Older bucket is ignored.
 
         except Exception as exc:
             self.error_count += 1
-
             print(
                 "TICK ERROR:",
                 repr(exc),
@@ -464,26 +497,35 @@ class MultiFeed:
 
     def get_candles(self, asset, period=60, limit=200):
         saved = self.store.get_candles(
-            asset,
-            period,
-            limit,
+            asset, period, limit
         )
 
-        builder = self.builders.get(
-            asset, {}
-        ).get(period)
+        with self.lock:
+            current = self.forming.get(
+                (asset, period)
+            )
 
-        if builder and builder.forming:
-            current = list(builder.forming)
+            if current:
+                current = list(current)
 
+        if current:
             if not saved or saved[-1][0] != current[0]:
                 saved.append(current)
             else:
                 saved[-1] = current
 
-        return saved[-limit:]
+        return saved[-max(1, int(limit)):]
 
     def status(self):
+        with self.lock:
+            last_tick = max(
+                (
+                    value[0]
+                    for value in self.last_tick.values()
+                ),
+                default=None,
+            )
+
         return {
             "connected": (
                 not self.closed and self.qx is not None
@@ -492,13 +534,7 @@ class MultiFeed:
             "followed": self.followed_count,
             "ticks": self.tick_count,
             "errors": self.error_count,
-            "last_tick": max(
-                (
-                    value[0]
-                    for value in self.last_tick.values()
-                ),
-                default=None,
-            ),
+            "last_tick": last_tick,
             "database_candles": self.store.total,
             "database_ticks": self.store.tick_total,
         }
