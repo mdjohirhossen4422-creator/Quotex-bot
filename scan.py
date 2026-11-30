@@ -1,753 +1,604 @@
 #!/usr/bin/env python3
-"""Quotex OTC M1 Hybrid Scanner - 5 Engine + AI Sensor."""
+# -*- coding: utf-8 -*-
+"""Quotex OTC 10-engine hybrid scanner. Signal-only; no auto trading."""
 
 import argparse
 import json
+import math
 import os
 import time
-import math
 
 from candle_store import CandleStore, PERIODS
-
 from analysis import (
-    Analysis,
-    analyze,
-    analyze_smart,
-    analyze_ensemble,
-    analyze_pa,
-    analyze_discipline,
+    Analysis, analyze, analyze_smart, analyze_ensemble,
+    analyze_pa, analyze_discipline,
 )
-
 from payout import DEFAULT_PAYOUT
 
+PERIOD_LABEL = {60: "M1"}
+ENGINE_COUNT = 10
 
-PERIOD_LABEL = {60: "1m"}
-ENGINE_COUNT = 5
+ENGINE_FUNCTIONS = {
+    "rule": analyze,
+    "smart": analyze_smart,
+    "ensemble": analyze_ensemble,
+    "pa": analyze_pa,
+    "ai_sensor": None,
+    "ema_trend": None,
+    "rsi_momentum": None,
+    "macd": None,
+    "bollinger": None,
+    "support_resistance": None,
+}
 
 
 def parse_periods(spec):
     if not spec or spec.strip().lower() == "all":
         return list(PERIODS)
-
-    result = []
-    for item in spec.split(","):
-        item = item.strip()
-        if item:
-            result.append(int(item))
-
-    return result or list(PERIODS)
+    try:
+        values = [int(x.strip()) for x in spec.split(",") if x.strip()]
+        return values or list(PERIODS)
+    except ValueError:
+        raise SystemExit("Invalid period list")
 
 
 def entry_plan(period, last_time, now, expiry_candles=1):
-    next_time = last_time + period
+    next_time = int(last_time) + period
     boundary = (int(now // period) + 1) * period
-
     entry = max(next_time, boundary)
-    expiry = entry + period * max(1, expiry_candles)
-
+    expiry = entry + period * max(1, int(expiry_candles))
     return {
         "entry_at": entry,
         "expiry_at": expiry,
         "entry_in": max(0, int(entry - now)),
         "expires_in": max(0, int(expiry - now)),
-        "expiry_candles": max(1, expiry_candles),
+        "expiry_candles": max(1, int(expiry_candles)),
     }
 
 
-def is_dead(candles, window=20):
-    if len(candles) < window:
-        return False
-
-    return all(
-        float(c[1]) == float(c[2])
-        for c in candles[-window:]
-    )
+def _action(value):
+    value = str(value or "").upper().strip()
+    return {"UP": "CALL", "BUY": "CALL",
+            "DOWN": "PUT", "SELL": "PUT"}.get(value, value)
 
 
-def _normalize_action(action):
-    action = str(action or "").upper().strip()
-
-    aliases = {
-        "UP": "CALL",
-        "BUY": "CALL",
-        "DOWN": "PUT",
-        "SELL": "PUT",
-    }
-
-    return aliases.get(action, action)
-
-
-def _engine_confidence(result):
+def _number(value):
     try:
-        value = float(getattr(result, "confidence", 0) or 0)
+        value = float(value)
+        return value if math.isfinite(value) else None
     except (TypeError, ValueError):
-        return 0.0
-
-    if value > 1:
-        value /= 100.0
-
-    return max(0.0, min(1.0, value))
+        return None
 
 
-def _rule_confidence(result):
-    bull = int(getattr(result, "bull", 0) or 0)
-    bear = int(getattr(result, "bear", 0) or 0)
+def _candles(candles):
+    """Candle format: [timestamp, open, close, high, low]."""
+    o = [float(c[1]) for c in candles]
+    c = [float(x[2]) for x in candles]
+    h = [float(x[3]) for x in candles]
+    l = [float(x[4]) for x in candles]
+    for i in range(len(c)):
+        if not all(math.isfinite(x) for x in (o[i], c[i], h[i], l[i])):
+            raise ValueError("Non-finite candle value")
+        if h[i] < max(o[i], c[i]) or l[i] > min(o[i], c[i]) or h[i] < l[i]:
+            raise ValueError("Invalid OHLC candle")
+    return o, c, h, l
 
-    total = bull + bear
-    if total <= 0:
-        return 0.0
-
-    return min(1.0, abs(bull - bear) / total)
-
-
-def _valid_number(value):
-    try:
-        return math.isfinite(float(value))
-    except (TypeError, ValueError):
-        return False
-
-
-# --------------------------------------------------
-# INDICATORS
-# --------------------------------------------------
 
 def _ema(values, period):
     if len(values) < period:
         return None
-
-    multiplier = 2.0 / (period + 1)
+    k = 2.0 / (period + 1)
     result = sum(values[:period]) / period
-
     for value in values[period:]:
-        result = (
-            value * multiplier
-            + result * (1.0 - multiplier)
-        )
-
+        result = value * k + result * (1 - k)
     return result
+
+
+def _ema_series(values, period):
+    if len(values) < period:
+        return [None] * len(values)
+    out = [None] * (period - 1)
+    value = sum(values[:period]) / period
+    out.append(value)
+    k = 2.0 / (period + 1)
+    for x in values[period:]:
+        value = x * k + value * (1 - k)
+        out.append(value)
+    return out
 
 
 def _rsi(values, period=14):
     if len(values) <= period:
         return None
-
-    changes = [
-        values[i] - values[i - 1]
-        for i in range(1, len(values))
-    ]
-
-    gains = [max(x, 0.0) for x in changes]
-    losses = [max(-x, 0.0) for x in changes]
-
-    avg_gain = sum(gains[:period]) / period
-    avg_loss = sum(losses[:period]) / period
-
+    changes = [values[i] - values[i - 1] for i in range(1, len(values))]
+    gains = [max(x, 0) for x in changes]
+    losses = [max(-x, 0) for x in changes]
+    ag = sum(gains[:period]) / period
+    al = sum(losses[:period]) / period
     for i in range(period, len(gains)):
-        avg_gain = (
-            avg_gain * (period - 1) + gains[i]
-        ) / period
-
-        avg_loss = (
-            avg_loss * (period - 1) + losses[i]
-        ) / period
-
-    if avg_loss == 0:
-        return 100.0
-
-    rs = avg_gain / avg_loss
-    return 100.0 - (100.0 / (1.0 + rs))
+        ag = (ag * (period - 1) + gains[i]) / period
+        al = (al * (period - 1) + losses[i]) / period
+    if al == 0:
+        return 100.0 if ag > 0 else 50.0
+    return 100 - 100 / (1 + ag / al)
 
 
-# --------------------------------------------------
-# 5TH ENGINE: AI-STYLE SENSOR
-# --------------------------------------------------
+def _result(asset, period, candles, engine, score, reasons, values):
+    action = "CALL" if score >= 2 else "PUT" if score <= -2 else "NEUTRAL"
+    confidence = min(1.0, abs(score) / 5.0)
+    return Analysis(
+        asset=asset, period=period, candles=len(candles), enough=True,
+        action=action, score=round(abs(score) * 20),
+        bull=max(0, int(score)), bear=max(0, int(-score)),
+        reasons=reasons, values=values,
+        note=f"{engine}: score {score:.2f}",
+        engine=engine, confidence=confidence,
+    )
 
+
+def _wait(asset, period, candles, engine, required):
+    return Analysis(
+        asset=asset, period=period, candles=len(candles), enough=False,
+        action="NEUTRAL", engine=engine, confidence=0,
+        values={"status": "WAIT", "required": required,
+                "available": len(candles)},
+        note=f"{engine.upper()} WAIT: {len(candles)}/{required} candles",
+    )
+
+
+# Engine 5: indicator + candle sensor
 def analyze_ai_sensor(asset, period, candles):
-    """
-    Indicator-based AI-style sensor.
-    Candle format: [timestamp, open, close, high, low]
-    Requires 25 closed candles.
-    """
+    if len(candles) < 25:
+        return _wait(asset, period, candles, "ai_sensor", 25)
+    o, c, h, l = _candles(candles)
+    score, reasons = 0.0, []
+    e9, e21 = _ema(c[-40:], 9), _ema(c[-40:], 21)
+    if e9 is not None and e21 is not None:
+        if e9 > e21:
+            score += 1.5
+            reasons.append("EMA9 above EMA21")
+        elif e9 < e21:
+            score -= 1.5
+            reasons.append("EMA9 below EMA21")
+    momentum = c[-1] - c[-6]
+    if momentum > 0:
+        score += 1
+        reasons.append("Positive 5-candle momentum")
+    elif momentum < 0:
+        score -= 1
+        reasons.append("Negative 5-candle momentum")
+    r = _rsi(c)
+    if r is not None:
+        if 52 <= r <= 70:
+            score += 1
+            reasons.append("RSI bullish zone")
+        elif 30 <= r <= 48:
+            score -= 1
+            reasons.append("RSI bearish zone")
+        elif r < 25:
+            score += .5
+            reasons.append("RSI oversold")
+        elif r > 75:
+            score -= .5
+            reasons.append("RSI overbought")
+    span = h[-1] - l[-1]
+    body = c[-1] - o[-1]
+    strength = abs(body) / span if span else 0
+    if strength >= .55:
+        score += 1 if body > 0 else -1
+        reasons.append("Strong candle body")
+    if c[-1] > max(h[-6:-1]):
+        score += .5
+        reasons.append("Recent high breakout")
+    elif c[-1] < min(l[-6:-1]):
+        score -= .5
+        reasons.append("Recent low breakdown")
+    return _result(asset, period, candles, "ai_sensor", score, reasons,
+                   {"ema9": e9, "ema21": e21, "rsi": r,
+                    "momentum": momentum, "body_strength": strength})
 
-    count = len(candles)
 
-    if count < 25:
-        return Analysis(
-            asset=asset,
-            period=period,
-            candles=count,
-            enough=False,
-            action="NEUTRAL",
-            reasons=[],
-            values={
-                "sensor_status": "WAITING",
-                "required_candles": 25,
-                "available_candles": count,
-            },
-            note=f"AI SENSOR WAIT: {count}/25 candles",
-            engine="ai_sensor",
-            confidence=0.0,
-        )
+# Engine 6: EMA trend
+def analyze_ema_trend(asset, period, candles):
+    if len(candles) < 52:
+        return _wait(asset, period, candles, "ema_trend", 52)
+    _, c, _, _ = _candles(candles)
+    e9, e21, e50 = _ema(c, 9), _ema(c, 21), _ema(c, 50)
+    p9, p21 = _ema(c[:-1], 9), _ema(c[:-1], 21)
+    score, reasons = 0.0, []
+    if e9 > e21 > e50:
+        score += 3
+        reasons.append("EMA 9/21/50 bullish alignment")
+    elif e9 < e21 < e50:
+        score -= 3
+        reasons.append("EMA 9/21/50 bearish alignment")
+    if c[-1] > e50:
+        score += 1
+        reasons.append("Price above EMA50")
+    elif c[-1] < e50:
+        score -= 1
+        reasons.append("Price below EMA50")
+    if e9 > p9 and e21 > p21:
+        score += .5
+        reasons.append("EMA slopes rising")
+    elif e9 < p9 and e21 < p21:
+        score -= .5
+        reasons.append("EMA slopes falling")
+    return _result(asset, period, candles, "ema_trend", score, reasons,
+                   {"ema9": e9, "ema21": e21, "ema50": e50})
 
+
+# Engine 7: RSI momentum
+def analyze_rsi_momentum(asset, period, candles):
+    if len(candles) < 20:
+        return _wait(asset, period, candles, "rsi_momentum", 20)
+    _, c, _, _ = _candles(candles)
+    r, prev = _rsi(c), _rsi(c[:-1])
+    score, reasons = 0.0, []
+    if r is not None:
+        if 52 <= r <= 68:
+            score += 2
+            reasons.append("RSI bullish momentum")
+        elif 32 <= r <= 48:
+            score -= 2
+            reasons.append("RSI bearish momentum")
+        elif r < 25:
+            score += 1
+            reasons.append("RSI deeply oversold")
+        elif r > 75:
+            score -= 1
+            reasons.append("RSI deeply overbought")
+    if prev is not None and r is not None:
+        if r > prev + 1:
+            score += .5
+            reasons.append("RSI rising")
+        elif r < prev - 1:
+            score -= .5
+            reasons.append("RSI falling")
+    return _result(asset, period, candles, "rsi_momentum", score, reasons,
+                   {"rsi": r, "previous_rsi": prev})
+
+
+# Engine 8: MACD
+def analyze_macd(asset, period, candles):
+    if len(candles) < 40:
+        return _wait(asset, period, candles, "macd", 40)
+    _, c, _, _ = _candles(candles)
+    fast, slow = _ema_series(c, 12), _ema_series(c, 26)
+    line = [None if a is None or b is None else a - b
+            for a, b in zip(fast, slow)]
+    valid = [x for x in line if x is not None]
+    sig_valid = _ema_series(valid, 9)
+    signal = [None] * (len(line) - len(sig_valid)) + sig_valid
+    i = len(c) - 1
+    if line[i] is None or signal[i] is None:
+        return _wait(asset, period, candles, "macd", 40)
+    score, reasons = 0.0, []
+    hist = line[i] - signal[i]
+    prev_hist = line[i-1] - signal[i-1] if line[i-1] is not None and signal[i-1] is not None else 0
+    if hist > 0:
+        score += 2
+        reasons.append("MACD above signal")
+    elif hist < 0:
+        score -= 2
+        reasons.append("MACD below signal")
+    if hist > prev_hist:
+        score += .5
+        reasons.append("MACD histogram rising")
+    elif hist < prev_hist:
+        score -= .5
+        reasons.append("MACD histogram falling")
+    return _result(asset, period, candles, "macd", score, reasons,
+                   {"macd": line[i], "macd_signal": signal[i], "histogram": hist})
+
+
+# Engine 9: Bollinger Bands
+def analyze_bollinger(asset, period, candles):
+    if len(candles) < 22:
+        return _wait(asset, period, candles, "bollinger", 22)
+    _, c, _, _ = _candles(candles)
+    window = c[-20:]
+    mid = sum(window) / 20
+    variance = sum((x - mid) ** 2 for x in window) / 20
+    sd = math.sqrt(variance)
+    upper, lower = mid + 2 * sd, mid - 2 * sd
+    score, reasons = 0.0, []
+    if c[-1] < lower:
+        score += 2
+        reasons.append("Close below lower Bollinger band")
+    elif c[-1] > upper:
+        score -= 2
+        reasons.append("Close above upper Bollinger band")
+    elif c[-1] > mid:
+        score += 1
+        reasons.append("Price above Bollinger middle")
+    elif c[-1] < mid:
+        score -= 1
+        reasons.append("Price below Bollinger middle")
+    return _result(asset, period, candles, "bollinger", score, reasons,
+                   {"upper": upper, "middle": mid, "lower": lower, "sd": sd})
+
+
+# Engine 10: Support / resistance
+def analyze_support_resistance(asset, period, candles):
+    if len(candles) < 30:
+        return _wait(asset, period, candles, "support_resistance", 30)
+    _, c, h, l = _candles(candles)
+    recent_h, recent_l = h[-21:-1], l[-21:-1]
+    resistance, support = max(recent_h), min(recent_l)
+    price = c[-1]
+    width = max(resistance - support, abs(price) * 0.00001)
+    score, reasons = 0.0, []
+    if price > resistance:
+        score += 2
+        reasons.append("Resistance breakout")
+    elif price < support:
+        score -= 2
+        reasons.append("Support breakdown")
+    elif (price - support) / width < .15:
+        score += 1.5
+        reasons.append("Price near support")
+    elif (resistance - price) / width < .15:
+        score -= 1.5
+        reasons.append("Price near resistance")
+    else:
+        reasons.append("Price inside support/resistance range")
+    return _result(asset, period, candles, "support_resistance", score, reasons,
+                   {"support": support, "resistance": resistance, "price": price})
+
+
+ENGINE_FUNCTIONS.update({
+    "ai_sensor": analyze_ai_sensor,
+    "ema_trend": analyze_ema_trend,
+    "rsi_momentum": analyze_rsi_momentum,
+    "macd": analyze_macd,
+    "bollinger": analyze_bollinger,
+    "support_resistance": analyze_support_resistance,
+})
+
+
+def _engine_confidence(result, name):
+    if name == "rule":
+        bull = int(getattr(result, "bull", 0) or 0)
+        bear = int(getattr(result, "bear", 0) or 0)
+        total = bull + bear
+        return min(1.0, abs(bull - bear) / total) if total else 0.0
     try:
-        # Correct OHLC indexing:
-        # [timestamp, open, close, high, low]
-
-        opens = [float(c[1]) for c in candles]
-        closes = [float(c[2]) for c in candles]
-        highs = [float(c[3]) for c in candles]
-        lows = [float(c[4]) for c in candles]
-
-        for values in (opens, closes, highs, lows):
-            if not all(_valid_number(x) for x in values):
-                raise ValueError("Invalid candle price")
-
-        for i in range(count):
-            if highs[i] < lows[i]:
-                raise ValueError("Invalid candle high/low")
-
-            if highs[i] < max(opens[i], closes[i]):
-                raise ValueError("High below open/close")
-
-            if lows[i] > min(opens[i], closes[i]):
-                raise ValueError("Low above open/close")
-
-        score = 0.0
-        reasons = []
-
-        # 1. EMA trend
-        ema9 = _ema(closes[-40:], 9)
-        ema21 = _ema(closes[-40:], 21)
-
-        if ema9 is not None and ema21 is not None:
-            if ema9 > ema21:
-                score += 1.5
-                reasons.append("EMA trend bullish")
-            elif ema9 < ema21:
-                score -= 1.5
-                reasons.append("EMA trend bearish")
-
-        # 2. Momentum
-        momentum = closes[-1] - closes[-6]
-
-        if momentum > 0:
-            score += 1.0
-            reasons.append("Price momentum UP")
-        elif momentum < 0:
-            score -= 1.0
-            reasons.append("Price momentum DOWN")
-
-        # 3. RSI
-        rsi = _rsi(closes, 14)
-
-        if rsi is not None:
-            if 52 <= rsi <= 70:
-                score += 1.0
-                reasons.append("RSI bullish")
-            elif 30 <= rsi <= 48:
-                score -= 1.0
-                reasons.append("RSI bearish")
-            elif rsi > 75:
-                score -= 0.5
-                reasons.append("RSI overbought")
-            elif rsi < 25:
-                score += 0.5
-                reasons.append("RSI oversold")
-
-        # 4. Latest candle strength
-        candle_open = opens[-1]
-        candle_close = closes[-1]
-        candle_high = highs[-1]
-        candle_low = lows[-1]
-
-        candle_range = candle_high - candle_low
-        body = candle_close - candle_open
-
-        body_strength = (
-            abs(body) / candle_range
-            if candle_range > 0 else 0.0
-        )
-
-        if body > 0 and body_strength >= 0.55:
-            score += 1.0
-            reasons.append("Strong bullish candle")
-
-        elif body < 0 and body_strength >= 0.55:
-            score -= 1.0
-            reasons.append("Strong bearish candle")
-
-        # 5. Recent breakout
-        recent_high = max(highs[-6:-1])
-        recent_low = min(lows[-6:-1])
-
-        if closes[-1] > recent_high:
-            score += 0.5
-            reasons.append("Recent high breakout")
-
-        elif closes[-1] < recent_low:
-            score -= 0.5
-            reasons.append("Recent low breakdown")
-
-        # Final decision
-        if score >= 2.0:
-            action = "CALL"
-        elif score <= -2.0:
-            action = "PUT"
-        else:
-            action = "NEUTRAL"
-
-        confidence = min(1.0, abs(score) / 5.0)
-
-        return Analysis(
-            asset=asset,
-            period=period,
-            candles=count,
-            enough=True,
-            action=action,
-            score=round(score * 20),
-            bull=1 if score > 0 else 0,
-            bear=1 if score < 0 else 0,
-            reasons=reasons,
-            values={
-                "sensor_status": "ACTIVE",
-                "sensor_score": round(score, 2),
-                "ema9": ema9,
-                "ema21": ema21,
-                "rsi": round(rsi, 2) if rsi is not None else None,
-                "momentum": momentum,
-                "candle_strength": round(body_strength, 3),
-                "direction": (
-                    "UP" if action == "CALL"
-                    else "DOWN" if action == "PUT"
-                    else "NEUTRAL"
-                ),
-            },
-            note=f"AI SENSOR score: {score:.2f}/5",
-            engine="ai_sensor",
-            confidence=confidence,
-        )
-
-    except Exception as exc:
-        return Analysis(
-            asset=asset,
-            period=period,
-            candles=count,
-            enough=False,
-            action="NEUTRAL",
-            reasons=[],
-            values={"sensor_status": "ERROR"},
-            note=f"AI SENSOR ERROR: {exc}",
-            engine="ai_sensor",
-            confidence=0.0,
-        )
+        value = float(getattr(result, "confidence", 0) or 0)
+        if value > 1:
+            value /= 100
+        return max(0.0, min(1.0, value))
+    except (TypeError, ValueError):
+        return 0.0
 
 
-# --------------------------------------------------
-# HYBRID ENGINE
-# --------------------------------------------------
-
-def analyze_hybrid(
-    asset,
-    period,
-    candles,
-    confidence_threshold=0.55,
-    min_agreement=2,
-):
-    engines = {
-        "rule": analyze,
-        "smart": analyze_smart,
-        "ensemble": analyze_ensemble,
-        "pa": analyze_pa,
-        "ai_sensor": analyze_ai_sensor,
-    }
-
-    results = {}
-    errors = {}
-
-    for name, function in engines.items():
+def analyze_hybrid(asset, period, candles,
+                   confidence_threshold=0.55, min_agreement=3):
+    results, errors = {}, {}
+    for name, fn in ENGINE_FUNCTIONS.items():
         try:
-            results[name] = function(asset, period, candles)
+            results[name] = fn(asset, period, candles)
         except Exception as exc:
             errors[name] = str(exc)
 
     votes = {"CALL": [], "PUT": []}
     details = {}
+    ready = 0
     reasons = []
-    ready_count = 0
 
-    for name in engines:
+    for name in ENGINE_FUNCTIONS:
         result = results.get(name)
-
         if result is None:
-            details[name] = {
-                "action": "ERROR",
-                "confidence": 0,
-            }
+            details[name] = {"action": "ERROR", "confidence": 0}
             continue
-
-        if not result.enough:
+        if not getattr(result, "enough", False):
             details[name] = {
-                "action": "WAIT",
-                "confidence": 0,
+                "action": "WAIT", "confidence": 0,
                 "note": getattr(result, "note", ""),
             }
             continue
 
-        ready_count += 1
-        action = _normalize_action(result.action)
-
-        if action not in ("CALL", "PUT"):
-            details[name] = {
-                "action": "NEUTRAL",
-                "confidence": 0,
-            }
-            continue
-
-        confidence = (
-            _rule_confidence(result)
-            if name == "rule"
-            else _engine_confidence(result)
-        )
-
-        votes[action].append({
-            "engine": name,
-            "confidence": confidence,
-        })
+        ready += 1
+        action = _action(result.action)
+        confidence = _engine_confidence(result, name)
 
         details[name] = {
-            "action": action,
-            "direction": "UP" if action == "CALL" else "DOWN",
+            "action": action if action in ("CALL", "PUT") else "NEUTRAL",
             "confidence": round(confidence * 100, 1),
+            "note": getattr(result, "note", ""),
         }
 
-    call_votes = votes["CALL"]
-    put_votes = votes["PUT"]
+        if action in votes:
+            votes[action].append({
+                "engine": name,
+                "confidence": confidence,
+            })
 
-    if len(call_votes) > len(put_votes):
-        direction = "CALL"
-        agreeing = call_votes
-    elif len(put_votes) > len(call_votes):
-        direction = "PUT"
-        agreeing = put_votes
+        for reason in (getattr(result, "reasons", []) or [])[:2]:
+            reasons.append(f"{name.upper()}: {reason}")
+
+    calls, puts = votes["CALL"], votes["PUT"]
+    if len(calls) > len(puts):
+        direction, agreeing = "CALL", calls
+    elif len(puts) > len(calls):
+        direction, agreeing = "PUT", puts
     else:
-        direction = "NEUTRAL"
-        agreeing = []
+        direction, agreeing = "NEUTRAL", []
 
-    average_confidence = (
-        sum(v["confidence"] for v in agreeing) / len(agreeing)
-        if agreeing else 0.0
-    )
+    avg = sum(x["confidence"] for x in agreeing) / len(agreeing) if agreeing else 0
+    agreement = len(agreeing) / ENGINE_COUNT
+    combined = avg * .70 + agreement * .30
 
-    agreement_ratio = len(agreeing) / ENGINE_COUNT
-
-    combined = (
-        average_confidence * 0.70
-        + agreement_ratio * 0.30
-    )
-
-    enough_engines = ready_count >= 2
     final_action = "NEUTRAL"
-
-    if (
-        enough_engines
-        and direction in ("CALL", "PUT")
-        and len(agreeing) >= min_agreement
-        and combined >= confidence_threshold
-    ):
+    if (ready >= 3 and direction in ("CALL", "PUT")
+            and len(agreeing) >= min_agreement
+            and combined >= confidence_threshold):
         final_action = direction
 
-    for name, result in results.items():
-        for reason in (getattr(result, "reasons", []) or [])[:3]:
-            reasons.append(f"{name.upper()}: {reason}")
+    if ready < 3:
+        note = f"WAIT: {ready}/{ENGINE_COUNT} engines ready"
+    elif final_action == "NEUTRAL":
+        note = f"WAIT: {len(agreeing)}/{ENGINE_COUNT} agreement; score {combined*100:.1f}%"
+    else:
+        note = f"HYBRID {final_action}: {len(agreeing)}/{ENGINE_COUNT}; score {combined*100:.1f}%"
 
     for name, error in errors.items():
         reasons.append(f"{name.upper()} ERROR: {error}")
 
-    if not enough_engines:
-        note = (
-            f"WAIT: {ready_count}/{ENGINE_COUNT} engines ready"
-        )
-    elif final_action == "NEUTRAL":
-        note = (
-            f"WAIT: score {combined * 100:.1f}%, "
-            f"agreement {len(agreeing)}/{ENGINE_COUNT}"
-        )
-    else:
-        note = (
-            f"HYBRID {final_action}: "
-            f"score {combined * 100:.1f}%, "
-            f"agreement {len(agreeing)}/{ENGINE_COUNT}"
-        )
-
-    base = next(
-        (
-            results[name]
-            for name in engines
-            if name in results and results[name].enough
-        ),
-        None,
-    )
+    base = next((r for r in results.values() if getattr(r, "enough", False)), None)
 
     return Analysis(
-        asset=asset,
-        period=period,
-        candles=len(candles),
-        enough=enough_engines,
-        action=final_action,
+        asset=asset, period=period, candles=len(candles),
+        enough=ready >= 3, action=final_action,
         score=round(combined * 100),
-        bull=len(call_votes),
-        bear=len(put_votes),
+        bull=len(calls), bear=len(puts),
         reasons=reasons,
         values={
             "engine_votes": details,
-            "call_votes": len(call_votes),
-            "put_votes": len(put_votes),
-            "ready_engines": ready_count,
+            "call_votes": len(calls),
+            "put_votes": len(puts),
+            "ready_engines": ready,
             "total_engines": ENGINE_COUNT,
-            "agreement": round(agreement_ratio * 100, 1),
+            "agreement": round(agreement * 100, 1),
             "confidence_score": round(combined * 100, 1),
             "threshold": confidence_threshold * 100,
-            "ai_sensor": details.get("ai_sensor", {}),
         },
-        note=note,
-        engine="hybrid",
+        note=note, engine="hybrid",
         confidence=combined,
         regime=getattr(base, "regime", "") if base else "",
     )
 
 
-# --------------------------------------------------
-# SCAN ALL PAIRS
-# --------------------------------------------------
+def is_dead(candles, window=20):
+    if len(candles) < window:
+        return False
+    return all(float(c[1]) == float(c[2]) for c in candles[-window:])
 
-def scan_all(
-    store,
-    periods=None,
-    engine="hybrid",
-    top=200,
-    include_neutral=True,
-    min_candles=0,
-    expiry_candles=1,
-    skip_dead=False,
-    gate=False,
-    gate_threshold=0.55,
-    payout=DEFAULT_PAYOUT,
-):
+
+def scan_all(store, periods=None, engine="hybrid", top=200,
+             include_neutral=True, min_candles=0, expiry_candles=1,
+             skip_dead=False, gate=False, gate_threshold=.55,
+             payout=DEFAULT_PAYOUT):
     periods = list(periods or PERIODS)
-
-    engines = {
-        "rule": analyze,
-        "smart": analyze_smart,
-        "ensemble": analyze_ensemble,
-        "pa": analyze_pa,
-        "ai_sensor": analyze_ai_sensor,
-        "discipline": analyze_discipline,
-        "hybrid": analyze_hybrid,
-    }
-
-    fn = engines.get(engine, analyze)
+    engines = dict(ENGINE_FUNCTIONS)
+    engines["hybrid"] = analyze_hybrid
+    engines["discipline"] = analyze_discipline
+    fn = engines.get(engine, analyze_hybrid)
 
     try:
-        pairs = store.series(
-            min_candles=min_candles,
-            periods=periods,
-        )
+        pairs = store.series(min_candles=min_candles, periods=periods)
     except Exception as exc:
         return {
-            "engine": engine,
-            "error": "Cannot read candle series: " + str(exc),
+            "engine": engine, "error": str(exc),
             "message": "CANDLE DATABASE ERROR",
-            "signals": [],
-            "scanned": 0,
-            "ready": 0,
-            "waiting": 0,
-            "signal_count": 0,
+            "signals": [], "scanned": 0, "ready": 0,
+            "waiting": 0, "signal_count": 0,
         }
 
     now = time.time()
-
-    signals = []
-    waiting = 0
-    dead = 0
-    ready = 0
-    scan_errors = []
-    history = []
+    signals, history, errors = [], [], []
+    waiting = ready = dead = 0
 
     for asset, period in pairs:
         try:
             candles = store.load(asset, period, limit=5000)
-
             history.append({
-                "asset": asset,
-                "period": period,
+                "asset": asset, "period": period,
                 "candles": len(candles),
             })
-
+            if not candles:
+                waiting += 1
+                continue
             if skip_dead and is_dead(candles):
                 dead += 1
                 continue
 
-            if not candles:
-                waiting += 1
-                continue
-
             result = fn(asset, period, candles)
-
             if not result.enough:
                 waiting += 1
                 continue
-
             ready += 1
 
-            action = _normalize_action(result.action)
-
+            action = _action(result.action)
             if action not in ("CALL", "PUT"):
                 action = "NEUTRAL"
-
-            direction = {
-                "CALL": "UP",
-                "PUT": "DOWN",
-                "NEUTRAL": "NEUTRAL",
-            }[action]
-
             if action == "NEUTRAL" and not include_neutral:
                 continue
 
-            last_time = int(candles[-1][0])
-
             plan = entry_plan(
-                period,
-                last_time,
-                now,
-                expiry_candles,
+                period, int(candles[-1][0]), now, expiry_candles
             )
-
             signals.append({
-                "asset": asset,
-                "symbol": asset,
+                "asset": asset, "symbol": asset,
                 "period": period,
                 "label": PERIOD_LABEL.get(period, str(period) + "s"),
                 "action": action,
-                "direction": direction,
-                "signal": direction,
-                "display_signal": direction,
-                "score": result.score,
-                "bull": result.bull,
-                "bear": result.bear,
-                "regime": result.regime,
+                "direction": "UP" if action == "CALL" else "DOWN" if action == "PUT" else "NEUTRAL",
+                "signal": "UP" if action == "CALL" else "DOWN" if action == "PUT" else "NEUTRAL",
+                "display_signal": "UP" if action == "CALL" else "DOWN" if action == "PUT" else "WAIT",
+                "score": result.score, "bull": result.bull,
+                "bear": result.bear, "regime": result.regime,
                 "confidence": result.confidence,
                 "candles": result.candles,
                 "reasons": result.reasons or [],
-                "reason": "; ".join(
-                    str(x) for x in (result.reasons or [])
-                ),
-                "note": result.note,
-                "values": result.values or {},
-                "gate": None,
-                **plan,
+                "reason": "; ".join(map(str, result.reasons or [])),
+                "note": result.note, "values": result.values or {},
+                "gate": None, **plan,
             })
-
         except Exception as exc:
-            message = f"{asset} {period}: {repr(exc)}"
-            scan_errors.append(message)
-            print("PAIR SCAN ERROR:", message, flush=True)
+            msg = f"{asset} {period}: {exc!r}"
+            errors.append(msg)
+            print("PAIR SCAN ERROR:", msg, flush=True)
 
-    signals.sort(
-        key=lambda row: (
-            row["action"] == "NEUTRAL",
-            -float(row.get("confidence") or 0),
-        )
+    signals.sort(key=lambda x: (
+        x["action"] == "NEUTRAL",
+        -float(x.get("confidence") or 0)
+    ))
+    signal_count = sum(x["action"] in ("CALL", "PUT") for x in signals)
+
+    message = (
+        "NO CANDLES IN DATABASE" if not pairs else
+        "WAITING FOR SUFFICIENT CLOSED CANDLES" if ready == 0 else
+        f"SCAN COMPLETE: {ready} PAIRS ANALYZED"
     )
-
-    signal_count = sum(
-        1 for row in signals
-        if row["action"] in ("CALL", "PUT")
-    )
-
-    if not pairs:
-        message = "NO CANDLES IN DATABASE"
-    elif ready == 0:
-        message = "WAITING FOR SUFFICIENT CLOSED M1 CANDLES"
-    else:
-        message = f"SCAN COMPLETE: {ready} PAIRS ANALYZED"
-
     return {
-        "engine": engine,
-        "periods": periods,
-        "now": int(now),
-        "scanned": len(pairs),
-        "ready": ready,
-        "waiting": waiting,
-        "dead": dead,
-        "errors": scan_errors[:20],
-        "history": history[:100],
-        "message": message,
-        "gate": False,
-        "gated_out": 0,
+        "engine": engine, "periods": periods, "now": int(now),
+        "scanned": len(pairs), "ready": ready, "waiting": waiting,
+        "dead": dead, "errors": errors[:20],
+        "history": history[:100], "message": message,
+        "gate": False, "gated_out": 0,
         "signal_count": signal_count,
         "signals": signals[:top] if top else signals,
     }
 
 
-# --------------------------------------------------
-# COMMAND LINE
-# --------------------------------------------------
-
 def main():
     parser = argparse.ArgumentParser()
-
     parser.add_argument("periods", nargs="?", default="60")
     parser.add_argument("--db", default="data/candles.db")
     parser.add_argument("--top", type=int, default=20)
-
-    parser.add_argument(
-        "--engine",
-        choices=[
-            "rule",
-            "smart",
-            "ensemble",
-            "pa",
-            "ai_sensor",
-            "discipline",
-            "hybrid",
-        ],
-        default="hybrid",
-    )
-
+    parser.add_argument("--engine", choices=list(ENGINE_FUNCTIONS) + ["hybrid", "discipline"], default="hybrid")
     parser.add_argument("--all", action="store_true")
     parser.add_argument("--watch", action="store_true")
-
     args = parser.parse_args()
 
     if not os.path.exists(args.db):
         raise SystemExit("Candle database not found: " + args.db)
 
-    periods = parse_periods(args.periods)
     store = CandleStore(args.db)
-
     try:
         while True:
             report = scan_all(
-                store,
-                periods,
-                engine=args.engine,
-                top=args.top,
+                store, parse_periods(args.periods),
+                engine=args.engine, top=args.top,
                 include_neutral=args.all,
             )
-
-            print(
-                json.dumps(report, indent=2, default=str),
-                flush=True,
-            )
-
+            print(json.dumps(report, indent=2, default=str), flush=True)
             if not args.watch:
                 break
-
             time.sleep(15)
-
     except KeyboardInterrupt:
         print("Scanner stopped")
-
     finally:
         store.close()
 
