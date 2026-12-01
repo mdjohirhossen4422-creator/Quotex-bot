@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+
 """
-QUOTEX ULTRA AI - 10 ENGINE DASHBOARD
-M1 OTC | Signal only | No automatic trading
+QUOTEX ULTRA AI SIGNAL DASHBOARD
+Live OTC M1 | 10 Engine | Signal Only
+No automatic trading.
 """
 
 from __future__ import annotations
 
-import json
 import os
-import threading
+import json
 import time
+import threading
 import traceback
 
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 
 from candle_store import CandleStore, MultiFeed
 from scan import scan_all
@@ -27,7 +29,7 @@ PORT = int(os.environ.get("PORT", "10000"))
 
 PERIOD = 60
 SCAN_INTERVAL = 5
-FEED_RETRY_SECONDS = 30
+FEED_RETRY = 30
 
 
 def pct(value):
@@ -36,18 +38,11 @@ def pct(value):
         if 0 <= n <= 1:
             n *= 100
         return round(max(0, min(100, n)), 1)
-    except (TypeError, ValueError):
+    except (ValueError, TypeError):
         return 0.0
 
 
-def safe_int(value, default=0):
-    try:
-        return int(value or 0)
-    except (TypeError, ValueError):
-        return default
-
-
-class ScannerApp:
+class Bot:
 
     def __init__(self):
 
@@ -56,64 +51,53 @@ class ScannerApp:
         )
 
         self.feed = None
-        self.feed_assets = []
+        self.assets = []
 
         self.running = True
+        self.busy = False
 
         self.report = {}
-        self.last_scan = None
-        self.last_error = ""
+        self.error = ""
+
+        self.last_scan = 0
+        self.scan_count = 0
 
         self.history = deque(maxlen=100)
         self.seen = set()
 
         self.lock = threading.RLock()
         self.feed_lock = threading.Lock()
+        self.scan_lock = threading.Lock()
 
-        # START button requests an immediate scan.
-        self.scan_requested = threading.Event()
+        self.request_scan = threading.Event()
 
-        self.scan_count = 0
-        self.scan_busy = False
+    # ---------------- FEED ----------------
 
-    # -----------------------------------------------------
-    # MARKET FEED
-    # -----------------------------------------------------
-
-    def connect_feed(self):
+    def connect(self):
 
         if not self.feed_lock.acquire(blocking=False):
-            return False
+            return
 
         candidate = None
 
         try:
-            print(
-                "FEED: discovering OTC instruments",
-                flush=True
-            )
+
+            print("CONNECTING MARKET QX...", flush=True)
 
             candidate = MultiFeed(
                 assets=None,
                 periods=[PERIOD],
                 store=self.store,
                 wait_instruments=75,
-                verbose=True,
+                verbose=True
             )
 
             status = candidate.status() or {}
-
-            assets = list(
-                getattr(candidate, "assets", []) or []
-            )
+            assets = list(candidate.assets or [])
 
             if not status.get("connected") or not assets:
-
                 raise RuntimeError(
-                    "Feed not ready: "
-                    + str(status)
-                    + ", assets="
-                    + str(len(assets))
+                    "Market feed not ready: " + str(status)
                 )
 
             with self.lock:
@@ -121,43 +105,37 @@ class ScannerApp:
                 old = self.feed
 
                 self.feed = candidate
-                self.feed_assets = assets
-                self.last_error = ""
+                self.assets = assets
+                self.error = ""
 
                 candidate = None
 
-            if old is not None:
+            if old:
                 try:
                     old.close()
                 except Exception:
                     pass
 
             print(
-                "FEED READY:",
+                "MARKET CONNECTED:",
                 len(assets),
-                "OTC pairs",
+                "OTC PAIRS",
                 flush=True
             )
-
-            return True
 
         except Exception:
 
-            detail = traceback.format_exc()
-
-            with self.lock:
-                self.last_error = detail
+            self.error = traceback.format_exc()
 
             print(
-                "FEED CONNECT FAILED:\n" + detail,
+                "FEED ERROR:",
+                self.error,
                 flush=True
             )
 
-            return False
-
         finally:
 
-            if candidate is not None:
+            if candidate:
                 try:
                     candidate.close()
                 except Exception:
@@ -174,7 +152,7 @@ class ScannerApp:
 
             if feed is None:
 
-                self.connect_feed()
+                self.connect()
 
             else:
 
@@ -185,36 +163,29 @@ class ScannerApp:
                     if not status.get("connected"):
 
                         with self.lock:
-
                             if self.feed is feed:
                                 self.feed = None
-                                self.feed_assets = []
+                                self.assets = []
 
                         try:
                             feed.close()
                         except Exception:
                             pass
 
-                        self.connect_feed()
-
                 except Exception as exc:
 
-                    with self.lock:
-                        self.last_error = (
-                            "Feed status error: "
-                            + repr(exc)
-                        )
+                    self.error = "FEED STATUS: " + repr(exc)
 
-            time.sleep(FEED_RETRY_SECONDS)
+            time.sleep(FEED_RETRY)
 
-    # -----------------------------------------------------
-    # SCANNER
-    # -----------------------------------------------------
+    # ---------------- SCANNER ----------------
 
     def scan_once(self):
 
-        with self.lock:
-            self.scan_busy = True
+        if not self.scan_lock.acquire(blocking=False):
+            return
+
+        self.busy = True
 
         try:
 
@@ -223,50 +194,37 @@ class ScannerApp:
                 periods=[PERIOD],
                 engine="hybrid",
                 top=200,
-                include_neutral=True,
+                include_neutral=True
             )
 
             if not isinstance(report, dict):
-                raise TypeError(
-                    "scan_all returned non-dictionary"
-                )
+                raise TypeError("Invalid scanner result")
 
             now = time.time()
+
             fresh = []
 
-            for row in report.get("signals") or []:
+            for row in report.get("signals", []):
 
                 if not isinstance(row, dict):
                     continue
 
                 action = str(
-                    row.get("action") or "NEUTRAL"
+                    row.get("action", "NEUTRAL")
                 ).upper()
 
                 if action not in ("CALL", "PUT"):
                     continue
 
-                asset = str(
+                pair = str(
                     row.get("asset")
                     or row.get("symbol")
-                    or "?"
+                    or ""
                 )
 
-                period = safe_int(
-                    row.get("period"),
-                    PERIOD
-                )
+                entry = int(row.get("entry_at") or 0)
 
-                entry_at = safe_int(
-                    row.get("entry_at")
-                )
-
-                key = (
-                    asset,
-                    period,
-                    action,
-                    entry_at
-                )
+                key = (pair, action, entry)
 
                 if key in self.seen:
                     continue
@@ -275,21 +233,18 @@ class ScannerApp:
 
                 if len(self.seen) > 5000:
                     self.seen.clear()
-                    self.seen.add(key)
 
                 values = row.get("values") or {}
 
                 item = {
                     "time": now,
-                    "pair": asset,
+                    "pair": pair,
                     "signal": action,
-                    "score": pct(
-                        row.get("confidence")
+                    "direction": (
+                        "UP" if action == "CALL" else "DOWN"
                     ),
-                    "agreement": pct(
-                        values.get("agreement")
-                    ),
-                    "status": "পর্যবেক্ষণে",
+                    "confidence": pct(row.get("confidence")),
+                    "agreement": pct(values.get("agreement")),
                 }
 
                 fresh.append(item)
@@ -297,11 +252,7 @@ class ScannerApp:
                 try:
                     send_signal(row)
                 except Exception as exc:
-                    print(
-                        "TELEGRAM ERROR:",
-                        repr(exc),
-                        flush=True
-                    )
+                    print("TELEGRAM ERROR:", repr(exc))
 
             with self.lock:
 
@@ -309,189 +260,134 @@ class ScannerApp:
                 self.last_scan = now
                 self.scan_count += 1
 
-                self.history.extendleft(
-                    reversed(fresh)
-                )
+                self.history.extendleft(reversed(fresh))
 
-                err = report.get("error") or ""
+                errors = report.get("errors") or []
 
-                if not err and report.get("errors"):
-                    err = "\n".join(
-                        map(str, report["errors"][:5])
-                    )
-
-                if err:
-                    self.last_error = str(err)
-
-                elif report.get("scanned", 0):
-                    self.last_error = ""
+                if report.get("error"):
+                    self.error = str(report["error"])
+                elif errors:
+                    self.error = "\n".join(map(str, errors[:5]))
+                elif report.get("scanned"):
+                    self.error = ""
 
             print(
-                "SCAN COMPLETE:",
-                "scanned=",
-                report.get("scanned", 0),
-                "signals=",
-                report.get("signal_count", 0),
+                "SCAN:",
+                "PAIRS", report.get("scanned", 0),
+                "READY", report.get("ready", 0),
+                "UP", report.get("call_count", 0),
+                "DOWN", report.get("put_count", 0),
                 flush=True
             )
-
-            return True
 
         except Exception:
 
-            detail = traceback.format_exc()
-
-            with self.lock:
-                self.last_error = detail
-
-            print(
-                "SCAN ERROR:\n" + detail,
-                flush=True
-            )
-
-            return False
+            self.error = traceback.format_exc()
+            print("SCAN ERROR:", self.error, flush=True)
 
         finally:
 
-            with self.lock:
-                self.scan_busy = False
+            self.busy = False
+            self.scan_lock.release()
 
     def scan_loop(self):
 
-        # First scan starts immediately.
-        self.scan_requested.set()
+        self.request_scan.set()
 
         while True:
 
-            # Wait for either START request or normal interval.
-            self.scan_requested.wait(
-                SCAN_INTERVAL
-            )
+            self.request_scan.wait(SCAN_INTERVAL)
+            self.request_scan.clear()
 
-            self.scan_requested.clear()
+            if self.running:
+                self.scan_once()
 
-            with self.lock:
-                enabled = self.running
+    # ---------------- STATE ----------------
 
-            if not enabled:
-                continue
-
-            self.scan_once()
-
-    # -----------------------------------------------------
-    # DASHBOARD STATE
-    # -----------------------------------------------------
-
-    def state(self):
+    def state(self, selected="ALL"):
 
         with self.lock:
 
             report = dict(self.report)
-
+            assets = list(self.assets)
             history = list(self.history)
 
-            last_scan = self.last_scan
-
-            error = self.last_error
+            feed = self.feed
+            error = self.error
 
             running = self.running
-
-            feed = self.feed
-
-            assets = list(self.feed_assets)
-
-            scan_busy = self.scan_busy
-
-            scan_count = self.scan_count
+            busy = self.busy
 
         feed_status = {}
 
-        if feed is not None:
+        if feed:
 
             try:
                 feed_status = feed.status() or {}
-            except Exception as exc:
-                error = (
-                    error + "\n" + repr(exc)
-                ).strip()
+            except Exception:
+                pass
 
         signals = []
 
-        calls = 0
-        puts = 0
-
-        for row in report.get("signals") or []:
+        for row in report.get("signals", []):
 
             if not isinstance(row, dict):
                 continue
 
+            action = str(row.get("action", "NEUTRAL")).upper()
+
+            if action not in ("CALL", "PUT"):
+                continue
+
+            pair = str(row.get("asset") or row.get("symbol") or "")
+
+            if selected != "ALL" and pair != selected:
+                continue
+
             values = row.get("values") or {}
-
-            action = str(
-                row.get("action") or "NEUTRAL"
-            ).upper()
-
-            if action == "CALL":
-                calls += 1
-            elif action == "PUT":
-                puts += 1
-
-            votes = values.get("engine_votes") or {}
 
             signals.append({
 
-                "pair": str(
-                    row.get("asset")
-                    or row.get("symbol")
-                    or "?"
+                "pair": pair,
+
+                "signal": action,
+
+                "direction": (
+                    "UP" if action == "CALL" else "DOWN"
                 ),
 
-                "signal": (
-                    action
-                    if action in ("CALL", "PUT")
-                    else "WAIT"
-                ),
+                "confidence": pct(row.get("confidence")),
 
-                "score": pct(
-                    row.get("confidence")
-                ),
+                "agreement": pct(values.get("agreement")),
 
-                "agreement": pct(
-                    values.get("agreement")
-                ),
+                "entry_in": row.get("entry_in"),
 
-                "entry_in": safe_int(
-                    row.get("entry_in")
-                ),
+                "expiry_in": row.get("expires_in"),
 
-                "votes": votes,
+                "candles": row.get("candles", 0),
 
-                "note": str(
-                    row.get("note") or ""
-                ),
+                "note": row.get("note", ""),
 
-                "candles": safe_int(
-                    row.get("candles")
-                ),
+                "votes": values.get("engine_votes", {})
 
             })
 
-        connected = bool(
-            feed_status.get("connected")
+        signals.sort(
+            key=lambda x: x["confidence"],
+            reverse=True
         )
-
-        if connected:
-            connection = "CONNECTED"
-        elif error:
-            connection = "ERROR"
-        else:
-            connection = "STARTING"
 
         return {
 
             "running": running,
 
-            "connection": connection,
+            "busy": busy,
+
+            "connection": (
+                "CONNECTED" if feed_status.get("connected")
+                else "ERROR" if error
+                else "STARTING"
+            ),
 
             "timeframe": "M1",
 
@@ -503,1085 +399,596 @@ class ScannerApp:
 
             "ticks": self.store.tick_total,
 
-            "scanned": safe_int(
-                report.get("scanned")
-            ),
+            "scanned": report.get("scanned", 0),
 
-            "ready": safe_int(
-                report.get("ready")
-            ),
+            "ready": report.get("ready", 0),
 
-            "waiting": safe_int(
-                report.get("waiting")
-            ),
+            "waiting": report.get("waiting", 0),
 
-            "signal_count": safe_int(
-                report.get("signal_count")
-            ),
+            "signal_count": report.get("signal_count", 0),
 
-            "call_count": calls,
+            "call_count": report.get("call_count", 0),
 
-            "put_count": puts,
-
-            "engine_votes": (
-                signals[0].get("votes", {})
-                if signals else {}
-            ),
-
-            "last_scan": last_scan,
-
-            "scan_count": scan_count,
-
-            "scan_busy": scan_busy,
-
-            "message": str(
-                report.get("message")
-                or "ক্যান্ডেলের অপেক্ষায়"
-            ),
+            "put_count": report.get("put_count", 0),
 
             "signals": signals,
 
             "history": history,
 
-            "feed": feed_status,
+            "message": report.get(
+                "message", "WAITING FOR LIVE CANDLES"
+            ),
+
+            "last_scan": self.last_scan,
+
+            "scan_count": self.scan_count,
 
             "telegram_ready": telegram_ready(),
 
-            "error": error[-2500:],
+            "error": error[-2000:]
 
         }
 
 
-app = ScannerApp()
+bot = Bot()
 
 
-# =========================================================
-# MOBILE DASHBOARD HTML
-# =========================================================
+# ---------------- FRONTEND ----------------
 
-HTML = r'''<!doctype html>
-<html lang="bn">
+HTML = r"""
+<!DOCTYPE html>
+<html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<meta name="theme-color" content="#080d1b">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#080d19">
 <title>QUOTEX ULTRA AI</title>
 
 <style>
-:root{
- --bg:#080d1b;
- --panel:#14223b;
- --line:#29415f;
- --cyan:#48e5ff;
- --green:#35e6a5;
- --red:#ff6685;
- --gold:#ffd071;
- --muted:#9aacc7;
-}
 
 *{box-sizing:border-box}
 
 body{
  margin:0;
- padding:12px 12px 85px;
- background:
- radial-gradient(ellipse at 10% 0%,#25365f,transparent 42%),
- var(--bg);
- color:#eef5ff;
- font-family:system-ui,Arial,sans-serif;
+ background:#080d19;
+ color:#fff;
+ font-family:Arial,sans-serif;
+ padding:15px;
 }
 
-main{max-width:1100px;margin:auto}
-
-header{text-align:center;padding:15px 0 18px}
-
-.brand{
- font-size:clamp(23px,6vw,34px);
- font-weight:1000;
- color:var(--cyan);
- letter-spacing:1px;
+.container{
+ max-width:850px;
+ margin:auto;
 }
 
-.sub{
- font-size:10px;
- color:var(--muted);
- letter-spacing:2px;
- margin-top:5px;
+.header{
+ text-align:center;
+ padding:18px;
 }
 
-.status{
- display:inline-block;
- margin-top:13px;
- padding:8px 14px;
- border-radius:30px;
- border:1px solid var(--line);
- background:#13223a;
- font-size:11px;
+.header h1{
+ color:#00e6a0;
+ font-size:27px;
+ margin:5px;
 }
 
-.connected{color:var(--green)}
-.failed{color:var(--red)}
+.muted{color:#94a3b8;font-size:12px}
 
-.toolbar{
- display:grid;
- grid-template-columns:1fr 1fr;
- gap:9px;
- margin-bottom:12px;
+.card{
+ background:#111c30;
+ border:1px solid #253650;
+ border-radius:15px;
+ padding:16px;
+ margin:12px 0;
+}
+
+.row{
+ display:flex;
+ justify-content:space-between;
+ align-items:center;
+ gap:10px;
+}
+
+select,button{
+ width:100%;
+ padding:14px;
+ border-radius:10px;
+ border:1px solid #344761;
+ background:#17243a;
+ color:white;
+ font-size:15px;
+ margin-top:9px;
 }
 
 button{
+ background:#00b982;
+ color:#001b13;
+ font-weight:bold;
  border:0;
- border-radius:15px;
- padding:17px 7px;
- font-weight:1000;
- font-size:14px;
- background:linear-gradient(120deg,#48e5ff,#8e91ff);
- color:#07101c;
  cursor:pointer;
 }
 
 button:disabled{opacity:.5}
 
-.stop{
- background:linear-gradient(120deg,#a52e50,#66213d);
- color:white;
+.stats{
+ display:grid;
+ grid-template-columns:repeat(2,1fr);
+ gap:10px;
 }
 
-.secondary{
- background:#1b2b47;
- color:white;
- border:1px solid var(--line);
+.stat{
+ background:#17243a;
+ padding:13px;
+ border-radius:10px;
 }
 
-.panel{
- background:linear-gradient(145deg,#172640,#10192b);
- border:1px solid var(--line);
- border-radius:19px;
- padding:14px;
- margin-top:12px;
- box-shadow:0 8px 24px #0003;
+.stat b{
+ display:block;
+ font-size:23px;
+ margin-top:7px;
 }
 
-.hero{
- border-color:#6353a0;
- background:linear-gradient(135deg,#202b4a,#121e34);
-}
-
-.top{
- display:flex;
- align-items:center;
- justify-content:space-between;
- gap:8px;
-}
-
-.pair{
- font-size:21px;
- font-weight:950;
- overflow-wrap:anywhere;
+.signal-grid{
+ display:grid;
+ grid-template-columns:1fr 1fr;
+ gap:12px;
 }
 
 .signal{
- padding:12px;
- border-radius:14px;
- background:#253550;
- font-size:16px;
- font-weight:1000;
+ padding:22px 8px;
  text-align:center;
-}
-
-.direction{
- display:grid;
- grid-template-columns:1fr 1fr;
- gap:10px;
- margin-top:16px;
-}
-
-.direction-card{
- min-height:125px;
- border:2px solid var(--line);
- border-radius:18px;
- display:flex;
- flex-direction:column;
- align-items:center;
- justify-content:center;
- background:#0c1729;
- color:#91a3bd;
- opacity:.35;
-}
-
-.direction-card b{
- font-size:clamp(35px,10vw,55px);
- line-height:1;
-}
-
-.direction-card span{
- font-size:11px;
- font-weight:900;
- margin-top:10px;
-}
-
-.active-up{
- opacity:1!important;
- color:var(--green)!important;
- border-color:var(--green)!important;
- background:linear-gradient(145deg,#064b3a,#102b32)!important;
-}
-
-.active-down{
- opacity:1!important;
- color:var(--red)!important;
- border-color:var(--red)!important;
- background:linear-gradient(145deg,#57152a,#2a172b)!important;
-}
-
-.active-wait{
- opacity:1!important;
- color:var(--gold)!important;
- border-color:var(--gold)!important;
-}
-
-.CALL{color:var(--green)}
-.PUT{color:var(--red)}
-.WAIT{color:var(--gold)}
-
-.metrics{
- display:grid;
- grid-template-columns:repeat(3,1fr);
- gap:8px;
- margin-top:12px;
-}
-
-.metric{
- background:#ffffff09;
- border:1px solid #ffffff16;
- border-radius:12px;
- padding:10px 6px;
- text-align:center;
-}
-
-.metric small{
- color:var(--muted);
- font-size:10px;
-}
-
-.metric b{
- display:block;
- font-size:18px;
- margin-top:5px;
- overflow-wrap:anywhere;
-}
-
-.grid{
- display:grid;
- grid-template-columns:repeat(2,minmax(0,1fr));
- gap:9px;
- margin-top:12px;
-}
-
-.tile{
- background:#ffffff09;
- border:1px solid #ffffff16;
  border-radius:13px;
- padding:11px;
- min-width:0;
+ min-height:115px;
 }
 
-.tile small{
- font-size:10px;
- color:var(--muted);
+.up{
+ background:#063e32;
+ border:1px solid #00e6a0;
+ color:#00e6a0;
 }
 
-.tile b{
- display:block;
- font-size:20px;
- margin-top:5px;
- overflow-wrap:anywhere;
+.down{
+ background:#491c2b;
+ border:1px solid #ff526e;
+ color:#ff526e;
 }
 
-.cyan{color:var(--cyan)}
-.green{color:var(--green)}
-.gold{color:var(--gold)}
+.signal h2{font-size:30px;margin:8px}
 
-.engines{
- display:grid;
- grid-template-columns:repeat(2,minmax(0,1fr));
- gap:8px;
- margin-top:12px;
-}
-
-.engine{
- background:#0c1729;
- border:1px solid var(--line);
+.wait{
+ text-align:center;
+ color:#fbbf24;
+ padding:24px;
+ background:#29220f;
  border-radius:12px;
- padding:10px;
- min-width:0;
 }
-
-.engine b{font-size:11px;display:block}
-.engine strong{font-size:14px;display:block;margin-top:6px}
-.engine small{font-size:10px;color:var(--muted)}
 
 table{
  width:100%;
  border-collapse:collapse;
- min-width:420px;
- font-size:11px;
+ font-size:12px;
 }
 
-th,td{
+td,th{
+ padding:11px 5px;
+ border-bottom:1px solid #29364b;
  text-align:left;
- padding:10px 7px;
- border-bottom:1px solid var(--line);
- white-space:nowrap;
 }
 
-th{color:var(--muted)}
-.scroll{overflow:auto}
+.good{color:#00e6a0}
+.bad{color:#ff526e}
+.yellow{color:#fbbf24}
 
-.pairs{display:flex;flex-wrap:wrap;gap:6px}
+.small{font-size:11px;color:#94a3b8}
 
-.chip{
- padding:6px 9px;
- border:1px solid var(--line);
- border-radius:20px;
- font-size:10px;
- background:#101d32;
-}
-
-.note{
- font-size:10px;
- line-height:1.7;
- color:var(--muted);
- margin-top:10px;
-}
-
-#error{
- font-size:10px;
- color:#ff879c;
- white-space:pre-wrap;
- overflow-wrap:anywhere;
- margin-top:9px;
-}
-
-nav{
- position:fixed;
- bottom:0;
- left:0;
- right:0;
- display:flex;
- justify-content:space-around;
- background:#0b1426ed;
- border-top:1px solid var(--line);
- padding:12px 3px calc(12px + env(safe-area-inset-bottom));
- backdrop-filter:blur(12px);
-}
-
-nav a{
- color:#a9bad2;
- text-decoration:none;
- font-size:10px;
-}
-
-@media(min-width:650px){
- .engines{grid-template-columns:repeat(5,1fr)}
- .grid{grid-template-columns:repeat(4,1fr)}
- .toolbar{grid-template-columns:repeat(4,1fr)}
-}
-
-@media(max-width:350px){
- .metrics{gap:4px}
- .metric{padding:7px 3px}
- .metric b{font-size:14px}
-}
 </style>
 </head>
 
 <body>
-<main>
+<div class="container">
 
-<header>
- <div class="brand">QUOTEX ULTRA AI</div>
- <div class="sub">10 ENGINE HYBRID • LIVE OTC • M1</div>
- <div id="status" class="status">লাইভ ফিডের অপেক্ষায়...</div>
-</header>
-
-<div class="toolbar">
- <button id="startBtn" onclick="control('start')">
-  ▶ START SCAN
- </button>
-
- <button class="stop" onclick="control('stop')">
-  ■ STOP
- </button>
-
- <button class="secondary" onclick="telegramTest()">
-  ✉ TELEGRAM TEST
- </button>
-
- <button class="secondary" onclick="loadData()">
-  ↻ REFRESH
- </button>
+<div class="header">
+<h1>QUOTEX ULTRA AI</h1>
+<div class="muted">10 ENGINE HYBRID • LIVE OTC • M1</div>
+<p id="connection" class="yellow">CONNECTING...</p>
 </div>
 
-<section class="panel hero">
-
- <div class="top">
-  <div>
-   <small>সর্বশেষ সিগন্যাল</small>
-   <div id="heroPair" class="pair">
-    সিগন্যালের অপেক্ষায়
-   </div>
-  </div>
-
-  <div id="heroSignal" class="signal WAIT">
-   WAIT
-  </div>
- </div>
-
- <div class="direction">
-
-  <div id="upCard" class="direction-card">
-   <b>↑ UP</b>
-   <span>CALL • PRICE UP</span>
-  </div>
-
-  <div id="downCard" class="direction-card">
-   <b>↓ DOWN</b>
-   <span>PUT • PRICE DOWN</span>
-  </div>
-
- </div>
-
- <div class="metrics">
-
-  <div class="metric">
-   <small>Confidence</small>
-   <b id="score">—</b>
-  </div>
-
-  <div class="metric">
-   <small>Agreement</small>
-   <b id="agreement">—</b>
-  </div>
-
-  <div class="metric">
-   <small>Entry Timer</small>
-   <b id="entry">—</b>
-  </div>
-
- </div>
-
- <div class="note">
-  Confidence ও Agreement বিশ্লেষণমূলক স্কোর।
-  এগুলো জয়ের নিশ্চয়তা নয়। Auto Trade নেই।
- </div>
-
-</section>
-
-<section class="grid">
-
- <div class="tile">
-  <small>সংযুক্ত OTC পেয়ার</small>
-  <b id="pairs" class="cyan">0</b>
- </div>
-
- <div class="tile">
-  <small>মোট ক্যান্ডেল</small>
-  <b id="candles">0</b>
- </div>
-
- <div class="tile">
-  <small>মোট টিক</small>
-  <b id="ticks">0</b>
- </div>
-
- <div class="tile">
-  <small>স্ক্যান পেয়ার</small>
-  <b id="scanned">0</b>
- </div>
-
- <div class="tile">
-  <small>রেডি পেয়ার</small>
-  <b id="ready" class="green">0</b>
- </div>
-
- <div class="tile">
-  <small>অপেক্ষমাণ</small>
-  <b id="waiting" class="gold">0</b>
- </div>
-
- <div class="tile">
-  <small>CALL</small>
-  <b id="calls" class="green">0</b>
- </div>
-
- <div class="tile">
-  <small>PUT</small>
-  <b id="puts" style="color:var(--red)">0</b>
- </div>
-
-</section>
-
-<section class="panel" id="engines">
- <div class="top">
-  <b>🧠 ১০টি ENGINE VOTES</b>
-  <small id="engineStatus">WAIT</small>
- </div>
-
- <div id="engineList" class="engines"></div>
-</section>
-
-<section class="panel" id="signals">
-
- <b>📡 লাইভ সিগন্যাল তালিকা</b>
-
- <div class="scroll">
-  <table>
-   <thead>
-    <tr>
-     <th>পেয়ার</th>
-     <th>সিগন্যাল</th>
-     <th>স্কোর</th>
-     <th>সম্মতি</th>
-     <th>এন্ট্রি</th>
-    </tr>
-   </thead>
-
-   <tbody id="signalRows">
-    <tr><td colspan="5">ডেটার অপেক্ষায়...</td></tr>
-   </tbody>
-  </table>
- </div>
-
-</section>
-
-<section class="panel" id="history">
-
- <b>🕘 সিগন্যাল ইতিহাস</b>
-
- <div class="scroll">
-  <table>
-   <thead>
-    <tr>
-     <th>সময়</th>
-     <th>পেয়ার</th>
-     <th>সিগন্যাল</th>
-     <th>স্কোর</th>
-    </tr>
-   </thead>
-
-   <tbody id="historyRows">
-    <tr><td colspan="4">এখনো নতুন সিগন্যাল নেই</td></tr>
-   </tbody>
-  </table>
- </div>
-
- <div class="note">
-  এটি শনাক্ত হওয়া সিগন্যালের ইতিহাস,
-  যাচাইকৃত Win/Loss রেকর্ড নয়।
- </div>
-
-</section>
-
-<section class="panel">
-
- <b>🪙 সংযুক্ত OTC পেয়ার</b>
- <div id="pairList" class="pairs" style="margin-top:10px"></div>
-
-</section>
-
-<section class="panel">
-
- <b>⚙️ সার্ভার ও Telegram</b>
-
- <div class="note">
-  শেষ স্ক্যান: <span id="lastScan">অপেক্ষায়</span>
- </div>
-
- <div class="note">
-  মোট Scan: <span id="scanCount">0</span>
- </div>
-
- <div class="note">
-  Scanner: <span id="scannerStatus">চালু</span>
- </div>
-
- <div class="note">
-  Feed: <span id="feedInfo">অপেক্ষায়</span>
- </div>
-
- <div class="note">
-  Telegram: <span id="telegramStatus">পরীক্ষা হয়নি</span>
- </div>
-
- <div id="error">কোনো ত্রুটি নেই</div>
-
-</section>
-
-<div class="note" style="text-align:center;padding:12px">
- শুধু তথ্য ও বিশ্লেষণ • কোনো Auto Trading নেই
+<div class="card">
+<div class="row">
+<b>SELECT OTC MARKET</b>
+<span class="small">LIVE PAIR</span>
 </div>
 
-</main>
+<select id="pair">
+<option value="ALL">ALL OTC PAIRS</option>
+</select>
 
-<nav>
- <a href="#">⌂ Dashboard</a>
- <a href="#signals">⌁ Signals</a>
- <a href="#history">◷ History</a>
- <a href="#engines">⚙ Engines</a>
-</nav>
+<button id="generate" onclick="generateSignal()">
+GENERATE LIVE SIGNAL
+</button>
+
+<p id="message" class="small">Waiting for market data...</p>
+</div>
+
+<div class="card">
+<h3>AI SIGNAL RESULT</h3>
+
+<div id="result" class="wait">
+WAITING FOR SIGNAL
+</div>
+
+<div class="stats" style="margin-top:12px">
+<div class="stat">
+<span class="small">CONFIDENCE SCORE</span>
+<b id="confidence">--</b>
+</div>
+
+<div class="stat">
+<span class="small">ENGINE AGREEMENT</span>
+<b id="agreement">--</b>
+</div>
+
+<div class="stat">
+<span class="small">ENTRY COUNTDOWN</span>
+<b id="entry">--</b>
+</div>
+
+<div class="stat">
+<span class="small">CANDLE COUNT</span>
+<b id="candle">--</b>
+</div>
+</div>
+</div>
+
+<div class="card">
+<h3>LIVE MARKET STATUS</h3>
+<div class="stats">
+<div class="stat">OTC PAIRS<b id="pairs">0</b></div>
+<div class="stat">CANDLES<b id="candles">0</b></div>
+<div class="stat">TICKS<b id="ticks">0</b></div>
+<div class="stat">SCANNED<b id="scanned">0</b></div>
+<div class="stat">UP SIGNALS<b id="up" class="good">0</b></div>
+<div class="stat">DOWN SIGNALS<b id="down" class="bad">0</b></div>
+</div>
+</div>
+
+<div class="card">
+<h3>AVAILABLE SIGNALS</h3>
+<div style="overflow-x:auto">
+<table>
+<thead>
+<tr>
+<th>PAIR</th>
+<th>DIRECTION</th>
+<th>CONFIDENCE</th>
+<th>AGREEMENT</th>
+</tr>
+</thead>
+<tbody id="signals">
+<tr><td colspan="4">Waiting...</td></tr>
+</tbody>
+</table>
+</div>
+</div>
+
+<div class="card">
+<h3>SIGNAL HISTORY</h3>
+<div style="overflow-x:auto">
+<table>
+<thead>
+<tr>
+<th>TIME</th>
+<th>PAIR</th>
+<th>SIGNAL</th>
+<th>SCORE</th>
+</tr>
+</thead>
+<tbody id="history">
+<tr><td colspan="4">No history yet</td></tr>
+</tbody>
+</table>
+</div>
+</div>
+
+<div class="card">
+<h3>ENGINE STATUS</h3>
+<div id="engines" class="small">
+Waiting for analysis...
+</div>
+</div>
+
+<div class="card">
+<h3>SYSTEM MESSAGE</h3>
+<p id="error" class="small">No errors</p>
+<p class="small">
+Signal-only analysis. No automatic trading.
+No guaranteed win rate. Verify every signal.
+</p>
+</div>
+
+</div>
 
 <script>
 
 const $ = id => document.getElementById(id);
 
-const engineNames = {
- rule:'Rule Indicator',
- smart:'Smart Engine',
- ensemble:'Ensemble',
- pa:'Price Action',
- ai_sensor:'AI Sensor',
- ema_trend:'EMA Trend',
- rsi_momentum:'RSI Momentum',
- macd:'MACD',
- bollinger:'Bollinger Bands',
- support_resistance:'Support / Resistance'
-};
+let current = null;
+let previousPairs = "";
 
-function cell(row,value,cls){
-
- const td = document.createElement('td');
-
- td.textContent = value;
-
- if(cls) td.className = cls;
-
- row.appendChild(td);
+async function post(url){
+ const r = await fetch(url,{method:"POST"});
+ return await r.json();
 }
 
-function timer(n){
+async function generateSignal(){
 
- n = Math.max(0,Number(n)||0);
+ const btn = $("generate");
 
- return n >= 60
-  ? Math.floor(n/60)+'মি '+n%60+'সে'
-  : n+'সে';
+ btn.disabled = true;
+ btn.textContent = "ANALYZING MARKET...";
+
+ try{
+
+  await post("/api/generate");
+
+  $("message").textContent =
+   "New scan requested. Waiting for analysis...";
+
+ }catch(e){
+
+  $("message").textContent = String(e);
+
+ }
+
+ setTimeout(()=>{
+  btn.disabled=false;
+  btn.textContent="GENERATE LIVE SIGNAL";
+ },3000);
+
 }
 
-function direction(signal){
+function render(data){
 
- $('upCard').className = 'direction-card';
- $('downCard').className = 'direction-card';
+ current=data;
 
- if(signal === 'CALL'){
-  $('upCard').classList.add('active-up');
- }
- else if(signal === 'PUT'){
-  $('downCard').classList.add('active-down');
- }
- else{
-  $('upCard').classList.add('active-wait');
-  $('downCard').classList.add('active-wait');
- }
-}
+ $("connection").textContent =
+  "● "+data.connection+" • M1";
 
-function renderEngines(votes){
+ $("connection").className =
+  data.connection==="CONNECTED"?"good":"yellow";
 
- $('engineList').replaceChildren();
+ $("pairs").textContent=data.pair_count;
+ $("candles").textContent=data.candles;
+ $("ticks").textContent=data.ticks;
+ $("scanned").textContent=data.scanned;
 
- let active = 0;
+ $("up").textContent=data.call_count;
+ $("down").textContent=data.put_count;
 
- for(const [key,label] of Object.entries(engineNames)){
+ $("message").textContent =
+  data.busy?"AI ANALYZING...":data.message;
 
-  const v = (votes||{})[key] || {};
+ $("error").textContent =
+  data.error||"No errors";
 
-  const action = String(
-   v.action || 'WAIT'
-  ).toUpperCase();
+ const pairList=(data.pairs||[]).join("|");
 
-  if(action === 'CALL' || action === 'PUT'){
-   active++;
+ if(pairList!==previousPairs){
+
+  const select=$("pair");
+  const old=select.value;
+
+  select.innerHTML='<option value="ALL">ALL OTC PAIRS</option>';
+
+  (data.pairs||[]).forEach(p=>{
+
+   const op=document.createElement("option");
+   op.value=p;
+   op.textContent=p;
+   select.appendChild(op);
+
+  });
+
+  if([...select.options].some(x=>x.value===old)){
+   select.value=old;
   }
 
-  const box = document.createElement('div');
-  box.className = 'engine';
-
-  const name = document.createElement('b');
-  name.textContent = label;
-
-  const result = document.createElement('strong');
-  result.textContent = action;
-
-  result.className =
-   ['CALL','PUT'].includes(action)
-    ? action
-    : 'WAIT';
-
-  const score = document.createElement('small');
-
-  score.textContent =
-   Number(v.confidence||0).toFixed(1)+'%';
-
-  box.append(name,result,score);
-
-  $('engineList').appendChild(box);
+  previousPairs=pairList;
  }
 
- $('engineStatus').textContent =
-  active + '/10 Direction Votes';
-}
+ const selected=$("pair").value;
 
-function renderRows(id,rows,history=false){
+ const rows=(data.signals||[]).filter(s=>
+  selected==="ALL"||s.pair===selected
+ );
 
- $(id).replaceChildren();
+ const best=rows.find(s=>
+  s.signal==="CALL"||s.signal==="PUT"
+ );
+
+ if(best){
+
+  const up=best.signal==="CALL";
+
+  $("result").className="signal "+(up?"up":"down");
+
+  $("result").innerHTML=
+   "<h2>"+(up?"▲ UP / CALL":"▼ DOWN / PUT")+"</h2>"+
+   "<b>"+best.pair+"</b><br>"+
+   "<span class='small'>LIVE M1 SIGNAL</span>";
+
+  $("confidence").textContent=best.confidence+"%";
+  $("agreement").textContent=best.agreement+"%";
+  $("entry").textContent=
+   best.entry_in===null?"--":best.entry_in+" sec";
+
+  $("candle").textContent=best.candles;
+
+  $("engines").textContent=
+   JSON.stringify(best.votes||{},null,2);
+
+ }else{
+
+  $("result").className="wait";
+  $("result").textContent=
+   "WAIT • NO CONFIRMED SIGNAL";
+
+  $("confidence").textContent="--";
+  $("agreement").textContent="--";
+  $("entry").textContent="--";
+  $("candle").textContent="--";
+
+  $("engines").textContent=
+   "Insufficient candles or engine agreement.";
+
+ }
+
+ const tbody=$("signals");
+ tbody.innerHTML="";
 
  if(!rows.length){
 
-  const tr = document.createElement('tr');
+  tbody.innerHTML=
+   "<tr><td colspan='4'>No confirmed UP/DOWN signal</td></tr>";
 
-  cell(
-   tr,
-   history
-    ? 'এখনো নতুন সিগন্যাল নেই'
-    : 'কোনো সিগন্যাল নেই'
-  );
+ }else{
 
-  $(id).appendChild(tr);
+  rows.forEach(s=>{
 
-  return;
- }
+   const tr=document.createElement("tr");
 
- for(const s of rows.slice(0,history?12:35)){
+   const direction=s.signal==="CALL"?"UP":"DOWN";
 
-  const tr = document.createElement('tr');
+   tr.innerHTML=
+    "<td></td><td></td><td></td><td></td>";
 
-  if(history){
+   tr.children[0].textContent=s.pair;
+   tr.children[1].textContent=direction;
+   tr.children[1].className=
+    s.signal==="CALL"?"good":"bad";
 
-   cell(
-    tr,
-    new Date(s.time*1000).toLocaleTimeString('bn-BD')
-   );
+   tr.children[2].textContent=s.confidence+"%";
+   tr.children[3].textContent=s.agreement+"%";
 
-   cell(tr,s.pair);
-   cell(tr,s.signal,s.signal);
+   tbody.appendChild(tr);
 
-   cell(
-    tr,
-    Number(s.score||0).toFixed(1)+'%'
-   );
-
-  }else{
-
-   cell(tr,s.pair);
-   cell(tr,s.signal,s.signal);
-
-   cell(
-    tr,
-    Number(s.score||0).toFixed(1)+'%'
-   );
-
-   cell(
-    tr,
-    Number(s.agreement||0).toFixed(1)+'%'
-   );
-
-   cell(tr,timer(s.entry_in));
-  }
-
-  $(id).appendChild(tr);
- }
-}
-
-async function loadData(){
-
- try{
-
-  const r = await fetch(
-   '/api/state',
-   {cache:'no-store'}
-  );
-
-  if(!r.ok){
-   throw Error('HTTP '+r.status);
-  }
-
-  const d = await r.json();
-
-  $('status').textContent =
-   (d.connection==='CONNECTED'
-    ? '● LIVE FEED CONNECTED'
-    : d.connection==='ERROR'
-    ? '● FEED ERROR'
-    : '● CONNECTING')
-   +' • '+(d.running?'SCANNER ON':'SCANNER OFF');
-
-  $('status').className =
-   'status '+
-   (d.connection==='CONNECTED'
-    ? 'connected'
-    : d.connection==='ERROR'
-    ? 'failed'
-    : '');
-
-  const fields = [
-   ['pairs','pair_count'],
-   ['candles','candles'],
-   ['ticks','ticks'],
-   ['scanned','scanned'],
-   ['ready','ready'],
-   ['waiting','waiting'],
-   ['calls','call_count'],
-   ['puts','put_count'],
-   ['scanCount','scan_count']
-  ];
-
-  for(const [id,key] of fields){
-   $(id).textContent = d[key] ?? 0;
-  }
-
-  $('scannerStatus').textContent =
-   d.running
-    ? (d.scan_busy?'Scan চলছে':'চালু')
-    : 'বন্ধ';
-
-  $('startBtn').disabled = !d.running
-   ? false
-   : false;
-
-  $('lastScan').textContent =
-   d.last_scan
-    ? new Date(d.last_scan*1000).toLocaleString('bn-BD')
-    : 'অপেক্ষায়';
-
-  $('feedInfo').textContent =
-   JSON.stringify(d.feed||{});
-
-  $('telegramStatus').textContent =
-   d.telegram_ready
-    ? 'সেটআপ সম্পন্ন'
-    : 'Environment Variables প্রয়োজন';
-
-  $('error').textContent =
-   d.error || 'কোনো ত্রুটি নেই';
-
-  $('pairList').replaceChildren();
-
-  (d.pairs||[]).forEach(p=>{
-
-   const x = document.createElement('span');
-
-   x.className = 'chip';
-   x.textContent = p;
-
-   $('pairList').appendChild(x);
   });
 
-  renderRows(
-   'signalRows',
-   d.signals||[]
-  );
-
-  renderRows(
-   'historyRows',
-   d.history||[],
-   true
-  );
-
-  const s = (d.signals||[]).find(
-   x=>x.signal==='CALL'||x.signal==='PUT'
-  );
-
-  if(s){
-
-   $('heroPair').textContent = s.pair;
-
-   $('heroSignal').textContent =
-    s.signal==='CALL'
-     ? 'CALL • UP'
-     : 'PUT • DOWN';
-
-   $('heroSignal').className =
-    'signal '+s.signal;
-
-   direction(s.signal);
-
-   $('score').textContent =
-    Number(s.score||0).toFixed(1)+'%';
-
-   $('agreement').textContent =
-    Number(s.agreement||0).toFixed(1)+'%';
-
-   $('entry').textContent =
-    timer(s.entry_in);
-
-   renderEngines(s.votes||{});
-
-  }else{
-
-   $('heroPair').textContent =
-    'সিগন্যালের অপেক্ষায়';
-
-   $('heroSignal').textContent = 'WAIT';
-
-   $('heroSignal').className = 'signal WAIT';
-
-   direction('WAIT');
-
-   $('score').textContent = '—';
-   $('agreement').textContent = '—';
-   $('entry').textContent = '—';
-
-   renderEngines(d.engine_votes||{});
-  }
-
- }catch(e){
-
-  $('status').textContent =
-   'DASHBOARD CONNECTION ERROR';
-
-  $('status').className = 'status failed';
-
-  $('error').textContent = String(e);
  }
+
+ const hist=$("history");
+ hist.innerHTML="";
+
+ if(!(data.history||[]).length){
+
+  hist.innerHTML="<tr><td colspan='4'>No signals yet</td></tr>";
+
+ }else{
+
+  data.history.forEach(h=>{
+
+   const tr=document.createElement("tr");
+
+   const t=new Date(h.time*1000).toLocaleTimeString();
+
+   tr.innerHTML="<td></td><td></td><td></td><td></td>";
+
+   tr.children[0].textContent=t;
+   tr.children[1].textContent=h.pair;
+   tr.children[2].textContent=h.direction;
+   tr.children[2].className=
+    h.signal==="CALL"?"good":"bad";
+   tr.children[3].textContent=h.confidence+"%";
+
+   hist.appendChild(tr);
+
+  });
+
+ }
+
 }
 
-async function control(action){
+async function load(){
 
  try{
 
-  const button = $('startBtn');
+  const pair=$("pair").value;
 
-  if(action === 'start'){
-   button.disabled = true;
-   button.textContent = '⏳ SCAN REQUESTED';
-  }
-
-  const r = await fetch(
-   '/api/'+action,
-   {method:'POST'}
+  const r=await fetch(
+   "/api/state?pair="+encodeURIComponent(pair),
+   {cache:"no-store"}
   );
 
-  const d = await r.json();
+  if(!r.ok)throw new Error("API "+r.status);
 
-  if(!r.ok){
-   throw Error(d.error||'HTTP '+r.status);
-  }
-
-  if(action === 'start'){
-   $('error').textContent =
-    'নতুন Scan-এর অনুরোধ পাঠানো হয়েছে।';
-  }
-
-  await loadData();
+  render(await r.json());
 
  }catch(e){
 
-  $('error').textContent = String(e);
+  $("connection").textContent="CONNECTION ERROR";
+  $("error").textContent=String(e);
 
- }finally{
-
-  $('startBtn').disabled = false;
-  $('startBtn').textContent = '▶ START SCAN';
  }
+
 }
 
-async function telegramTest(){
+$("pair").addEventListener("change",load);
 
- try{
-
-  const r = await fetch(
-   '/api/telegram-test',
-   {method:'POST'}
-  );
-
-  const d = await r.json();
-
-  if(!r.ok || !d.ok){
-   throw Error(d.error||'Telegram test failed');
-  }
-
-  $('telegramStatus').textContent =
-   'Test message পাঠানো হয়েছে';
-
- }catch(e){
-
-  $('error').textContent =
-   'Telegram test ব্যর্থ: '+String(e);
- }
-}
-
-loadData();
-
-setInterval(loadData,2000);
+load();
+setInterval(load,2000);
 
 </script>
 </body>
-</html>'''
+</html>
+"""
 
 
-# =========================================================
-# HTTP SERVER
-# =========================================================
+# ---------------- HTTP SERVER ----------------
 
 class Handler(BaseHTTPRequestHandler):
 
-    def send_data(
-        self,
-        data,
-        content_type="application/json; charset=utf-8",
-        status=200
-    ):
+    def send_json(self, data, status=200, content_type=None):
 
         body = (
             data.encode("utf-8")
-            if isinstance(data,str)
-            else json.dumps(
-                data,
-                ensure_ascii=False
-            ).encode("utf-8")
+            if isinstance(data, str)
+            else json.dumps(data, ensure_ascii=False).encode("utf-8")
         )
 
         self.send_response(status)
 
         self.send_header(
             "Content-Type",
-            content_type
+            content_type or "application/json; charset=utf-8"
         )
 
-        self.send_header(
-            "Cache-Control",
-            "no-store"
-        )
-
-        self.send_header(
-            "Content-Length",
-            str(len(body))
-        )
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
 
         self.end_headers()
-
         self.wfile.write(body)
 
     def do_GET(self):
 
         path = urlparse(self.path).path
 
-        if path in ("/","/index.html"):
+        if path in ("/", "/index.html"):
 
-            return self.send_data(
+            return self.send_json(
                 HTML,
-                "text/html; charset=utf-8"
+                content_type="text/html; charset=utf-8"
             )
-
-        if path == "/api/state":
-            return self.send_data(app.state())
 
         if path == "/health":
 
-            return self.send_data({
-                "ok":True,
-                "service":"quotex-10-engine-dashboard"
-            })
+            return self.send_json({"ok": True})
+
+        if path == "/api/state":
+
+            query = parse_qs(urlparse(self.path).query)
+            selected = query.get("pair", ["ALL"])[0]
+
+            return self.send_json(bot.state(selected))
 
         self.send_error(404)
 
@@ -1589,117 +996,88 @@ class Handler(BaseHTTPRequestHandler):
 
         path = urlparse(self.path).path
 
-        if path == "/api/start":
+        if path in ("/api/start", "/api/generate"):
 
-            with app.lock:
-                app.running = True
+            bot.running = True
+            bot.request_scan.set()
 
-            # Request a new scan immediately.
-            # The scanner thread will process it after
-            # any currently running scan completes.
-            app.scan_requested.set()
-
-            return self.send_data({
-                "ok":True,
-                "running":True,
-                "message":"Immediate scan requested"
+            return self.send_json({
+                "ok": True,
+                "message": "Scan requested"
             })
 
         if path == "/api/stop":
 
-            with app.lock:
-                app.running = False
+            bot.running = False
+            bot.request_scan.clear()
 
-            app.scan_requested.clear()
-
-            return self.send_data({
-                "ok":True,
-                "running":False
+            return self.send_json({
+                "ok": True,
+                "running": False
             })
 
         if path == "/api/telegram-test":
 
             if not telegram_ready():
-
-                return self.send_data({
-                    "ok":False,
-                    "error":(
-                        "Render Environment Variables-এ "
-                        "ENABLE_TELEGRAM=true, "
-                        "TELEGRAM_BOT_TOKEN এবং "
-                        "TELEGRAM_CHAT_ID সেট করো।"
-                    )
-                },status=400)
+                return self.send_json(
+                    {"ok": False, "error": "Telegram not configured"},
+                    400
+                )
 
             try:
                 ok = send_test()
+                return self.send_json({"ok": bool(ok)})
             except Exception as exc:
-                return self.send_data({
-                    "ok":False,
-                    "error":str(exc)
-                },status=502)
-
-            return self.send_data(
-                {"ok":bool(ok)},
-                status=200 if ok else 502
-            )
+                return self.send_json(
+                    {"ok": False, "error": str(exc)}, 500
+                )
 
         self.send_error(404)
 
-    def log_message(self,fmt,*args):
-
-        print(
-            "[HTTP]",
-            fmt % args,
-            flush=True
-        )
+    def log_message(self, fmt, *args):
+        print("[HTTP]", fmt % args, flush=True)
 
 
-# =========================================================
-# START SERVER
-# =========================================================
+# ---------------- START ----------------
 
 def main():
 
     threading.Thread(
-        target=app.scan_loop,
-        daemon=True,
-        name="scanner"
-    ).start()
-
-    threading.Thread(
-        target=app.feed_loop,
+        target=bot.feed_loop,
         daemon=True,
         name="market-feed"
     ).start()
 
+    threading.Thread(
+        target=bot.scan_loop,
+        daemon=True,
+        name="signal-scanner"
+    ).start()
+
     server = ThreadingHTTPServer(
-        (HOST,PORT),
+        (HOST, PORT),
         Handler
     )
 
     print(
-        f"QUOTEX ULTRA AI running on {HOST}:{PORT}",
+        "QUOTEX ULTRA AI STARTED:",
+        PORT,
         flush=True
     )
 
     try:
-
         server.serve_forever()
 
     finally:
 
-        with app.lock:
-            feed = app.feed
-
-        if feed is not None:
+        if bot.feed:
 
             try:
-                feed.close()
+                bot.feed.close()
             except Exception:
                 pass
 
-        app.store.close()
+        bot.store.close()
 
 
 if __name__ == "__main__":
