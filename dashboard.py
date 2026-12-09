@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-QX QUANT - INSTANT OTC SIGNAL DASHBOARD
+QX QUANT - STABLE M1 SIGNAL DASHBOARD
 Signal only. No auto trading. No guaranteed results.
 """
 
@@ -37,64 +37,6 @@ def pct(value):
         return 0.0
 
 
-def quick_signal(rows):
-    """
-    Short-term tick momentum preview.
-    This is EARLY direction, not a confirmed prediction.
-    """
-    if not rows or len(rows) < 5:
-        return None
-
-    try:
-        prices = [float(x[1]) for x in rows[-20:]]
-        if len(prices) < 5 or any(x <= 0 for x in prices):
-            return None
-
-        first = prices[0]
-        last = prices[-1]
-        change = (last - first) / first * 100
-
-        # Average movement helps reduce tiny price noise.
-        moves = [
-            prices[i] - prices[i - 1]
-            for i in range(1, len(prices))
-        ]
-
-        positive = sum(1 for x in moves if x > 0)
-        negative = sum(1 for x in moves if x < 0)
-        total = max(1, positive + negative)
-
-        balance = abs(positive - negative) / total
-
-        if change > 0:
-            direction = "UP"
-        elif change < 0:
-            direction = "DOWN"
-        else:
-            direction = "WAIT"
-
-        if direction == "WAIT":
-            return None
-
-        # Do not describe a weak/noisy move as high confidence.
-        confidence = min(
-            68,
-            50 + balance * 12 + min(abs(change) * 1000, 6)
-        )
-
-        return {
-            "direction": direction,
-            "confidence": round(confidence, 1),
-            "change": round(change, 6),
-            "ticks": len(prices),
-            "type": "EARLY MOMENTUM",
-            "note": "Live tick movement; not a confirmed signal."
-        }
-
-    except Exception:
-        return None
-
-
 class Bot:
 
     def __init__(self):
@@ -110,8 +52,13 @@ class Bot:
         self.error = ""
 
         self.report = {}
-        self.preview = []
         self.history = deque(maxlen=100)
+
+        # Each pair keeps one result for its current M1 entry candle.
+        self.locked_signals = {}
+
+        # Prevent duplicate Telegram alerts.
+        self.sent_alerts = set()
 
         self.last_scan = 0
         self.scan_count = 0
@@ -193,41 +140,50 @@ class Bot:
                             feed.close()
                         except Exception:
                             pass
+
                 except Exception as exc:
                     self.error = "FEED STATUS: " + repr(exc)
 
             time.sleep(FEED_RETRY)
 
-    def make_previews(self):
-        with self.lock:
-            feed = self.feed
-            assets = list(self.assets)
+    def make_locked_item(self, row):
+        pair = str(row.get("asset") or row.get("symbol") or "")
+        action = str(row.get("action") or "NEUTRAL").upper()
 
-        if not assets:
-            assets = self.store.get_assets()
+        if not pair:
+            return None
 
-        results = []
+        enough = bool(row.get("enough"))
 
-        if feed:
-            for pair in assets:
-                try:
-                    ticks = feed.get_tick_history(pair, 20)
-                    item = quick_signal(ticks)
+        # The scanner's entry_at is stable during the same M1 candle.
+        entry_at = row.get("entry_at")
+        candle_count = int(row.get("candles") or 0)
 
-                    if item:
-                        item["pair"] = pair
-                        item["signal"] = item["direction"]
-                        results.append(item)
+        if entry_at is not None:
+            candle_key = int(entry_at)
+        else:
+            candle_key = "WAIT-" + str(candle_count)
 
-                except Exception as exc:
-                    print("PREVIEW ERROR:", pair, repr(exc), flush=True)
+        if not enough or action not in ("CALL", "PUT"):
+            direction = "WAIT"
+            action = "NEUTRAL"
+        else:
+            direction = "UP" if action == "CALL" else "DOWN"
 
-        results.sort(
-            key=lambda x: x["confidence"],
-            reverse=True
-        )
-
-        return results
+        return {
+            "_candle_key": candle_key,
+            "pair": pair,
+            "direction": direction,
+            "signal": action,
+            "confidence": pct(row.get("confidence")),
+            "type": "LOCKED M1 HYBRID",
+            "entry_at": entry_at,
+            "entry_in": row.get("entry_in"),
+            "candles": candle_count,
+            "note": row.get("note", ""),
+            "time": time.time(),
+            "preview": False,
+        }
 
     def scan_once(self):
         if not self.scan_lock.acquire(blocking=False):
@@ -236,10 +192,6 @@ class Bot:
         self.busy = True
 
         try:
-            # Fast direction from live tick movement.
-            previews = self.make_previews()
-
-            # Full analysis from completed candles.
             report = scan_all(
                 self.store,
                 periods=[PERIOD],
@@ -249,78 +201,75 @@ class Bot:
             )
 
             if not isinstance(report, dict):
-                report = {"signals": [], "error": "Invalid scanner response"}
-
-            now = time.time()
-
-            confirmed = []
-
-            for row in report.get("signals", []):
-                if not isinstance(row, dict):
-                    continue
-
-                action = str(row.get("action", "")).upper()
-
-                if action not in ("CALL", "PUT"):
-                    continue
-
-                if not row.get("enough"):
-                    continue
-
-                pair = str(row.get("asset") or row.get("symbol") or "")
-                direction = "UP" if action == "CALL" else "DOWN"
-
-                item = {
-                    "pair": pair,
-                    "direction": direction,
-                    "signal": action,
-                    "confidence": pct(row.get("confidence")),
-                    "type": "CONFIRMED HYBRID",
-                    "time": now,
-                    "candles": row.get("candles", 0),
-                    "note": row.get("note", ""),
-                    "entry_in": row.get("entry_in"),
-                    "preview": False,
+                report = {
+                    "signals": [],
+                    "error": "Invalid scanner response",
                 }
 
-                confirmed.append(item)
+            now = time.time()
+            rows = report.get("signals", [])
 
-                key = (
-                    pair,
-                    action,
-                    int(row.get("entry_at") or 0)
-                )
+            if not isinstance(rows, list):
+                rows = []
 
-                if pair and key not in getattr(self, "_seen", set()):
-                    if not hasattr(self, "_seen"):
-                        self._seen = set()
-
-                    self._seen.add(key)
-
-                    try:
-                        send_signal(row)
-                    except Exception as exc:
-                        print("TELEGRAM ERROR:", repr(exc), flush=True)
-
-            # Confirmed signals are always preferred.
-            confirmed.sort(
-                key=lambda x: x["confidence"],
-                reverse=True
-            )
+            new_history = []
 
             with self.lock:
                 self.report = report
-                self.preview = previews
                 self.last_scan = now
                 self.scan_count += 1
 
-                for item in confirmed:
-                    if not any(
-                        h.get("pair") == item["pair"]
-                        and h.get("time") == item["time"]
-                        for h in self.history
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+
+                    item = self.make_locked_item(row)
+                    if not item:
+                        continue
+
+                    pair = item["pair"]
+                    old = self.locked_signals.get(pair)
+
+                    # Same pair + same M1 entry candle:
+                    # keep the old direction unchanged.
+                    if (
+                        old
+                        and old.get("_candle_key") == item["_candle_key"]
                     ):
-                        self.history.appendleft(item)
+                        continue
+
+                    # New M1 candle: accept the new analysis result.
+                    self.locked_signals[pair] = item
+
+                    if item["direction"] in ("UP", "DOWN"):
+                        new_history.append(dict(item))
+
+                        alert_key = (
+                            pair,
+                            item["_candle_key"],
+                            item["signal"],
+                        )
+
+                        if alert_key not in self.sent_alerts:
+                            self.sent_alerts.add(alert_key)
+
+                            try:
+                                send_signal(row)
+                            except Exception as exc:
+                                print(
+                                    "TELEGRAM ERROR:",
+                                    repr(exc),
+                                    flush=True,
+                                )
+
+                for item in new_history:
+                    self.history.appendleft(item)
+
+                # Keep the duplicate-alert set bounded.
+                if len(self.sent_alerts) > 5000:
+                    self.sent_alerts = set(
+                        list(self.sent_alerts)[-2500:]
+                    )
 
                 if report.get("error"):
                     self.error = str(report["error"])
@@ -332,11 +281,12 @@ class Bot:
                     self.error = ""
 
             print(
-                "SCAN:",
-                "PREVIEW", len(previews),
-                "CONFIRMED", len(confirmed),
+                "STABLE SCAN:",
+                "SCANNED", report.get("scanned", 0),
                 "READY", report.get("ready", 0),
-                flush=True
+                "UP", report.get("call_count", 0),
+                "DOWN", report.get("put_count", 0),
+                flush=True,
             )
 
         except Exception:
@@ -362,11 +312,14 @@ class Bot:
             feed = self.feed
             assets = list(self.assets)
             report = dict(self.report)
-            previews = list(self.preview)
             history = list(self.history)
+            locked = [
+                dict(x) for x in self.locked_signals.values()
+            ]
             running = self.running
             busy = self.busy
             error = self.error
+            scan_count = self.scan_count
 
         status = {}
 
@@ -376,51 +329,29 @@ class Bot:
             except Exception:
                 pass
 
-        confirmed = []
-
-        for row in report.get("signals", []):
-            if not isinstance(row, dict):
-                continue
-
-            action = str(row.get("action", "")).upper()
-
-            if action not in ("CALL", "PUT") or not row.get("enough"):
-                continue
-
-            pair = str(row.get("asset") or row.get("symbol") or "")
-
-            if selected != "ALL" and pair != selected:
-                continue
-
-            confirmed.append({
-                "pair": pair,
-                "direction": "UP" if action == "CALL" else "DOWN",
-                "signal": action,
-                "confidence": pct(row.get("confidence")),
-                "type": "CONFIRMED HYBRID",
-                "entry_in": row.get("entry_in"),
-                "candles": row.get("candles", 0),
-                "preview": False,
-            })
-
-        selected_previews = [
-            x for x in previews
-            if selected == "ALL" or x["pair"] == selected
+        # Only confirmed UP/DOWN directions are displayed as signals.
+        confirmed = [
+            x for x in locked
+            if x.get("direction") in ("UP", "DOWN")
+            and (selected == "ALL" or x.get("pair") == selected)
         ]
 
-        # Confirmed signal first; early momentum if no confirmed signal.
-        visible = confirmed if confirmed else selected_previews
+        confirmed.sort(
+            key=lambda x: x.get("confidence", 0),
+            reverse=True,
+        )
 
-        if visible:
-            message = (
-                "CONFIRMED SIGNAL AVAILABLE"
-                if confirmed else
-                "EARLY LIVE MOMENTUM AVAILABLE"
-            )
+        if confirmed:
+            message = "M1 SIGNAL LOCKED — held until next candle"
         elif busy:
-            message = "ANALYZING LIVE MARKET..."
+            message = "ANALYZING CLOSED M1 CANDLES..."
         else:
-            message = "WAITING FOR LIVE TICK DATA"
+            message = "WAIT — NO CONFIRMED HYBRID SIGNAL"
+
+        try:
+            tg_ready = bool(telegram_ready())
+        except Exception:
+            tg_ready = False
 
         return {
             "running": running,
@@ -430,7 +361,7 @@ class Bot:
                 else "ERROR" if error else "STARTING"
             ),
             "timeframe": "M1",
-            "engine": "HYBRID + LIVE MOMENTUM",
+            "engine": "HYBRID M1 LOCK",
             "pairs": assets,
             "pair_count": len(assets),
             "candles": self.store.total,
@@ -440,13 +371,12 @@ class Bot:
             "waiting": report.get("waiting", 0),
             "call_count": report.get("call_count", 0),
             "put_count": report.get("put_count", 0),
-            "signals": visible,
-            "confirmed": confirmed,
-            "previews": selected_previews,
+            "signals": confirmed,
             "history": history,
             "message": message,
-            "scan_count": self.scan_count,
-            "telegram_ready": telegram_ready(),
+            "scan_count": scan_count,
+            "signal_lock": True,
+            "telegram_ready": tg_ready,
             "error": error[-1800:],
         }
 
@@ -473,7 +403,7 @@ HTML = r"""
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#07111e">
-<title>QX Quant Instant Signal</title>
+<title>QX Quant Stable Signal</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;padding:14px;background:#07111e;color:#f5f8ff;font-family:Arial,sans-serif}
@@ -516,8 +446,8 @@ footer{text-align:center;color:#8498b0;font-size:10px;padding:20px}
 <main>
 <header>
 <div class="logo">QX QUANT SYSTEM</div>
-<h1>INSTANT AI SIGNAL</h1>
-<div class="sub">LIVE OTC · M1 · ANALYSIS ONLY</div>
+<h1>STABLE M1 SIGNAL</h1>
+<div class="sub">LIVE OTC · HYBRID ENGINE · SIGNAL ONLY</div>
 <div id="connection" class="status">CONNECTING...</div>
 </header>
 
@@ -532,17 +462,17 @@ footer{text-align:center;color:#8498b0;font-size:10px;padding:20px}
 </section>
 
 <section class="panel">
-<div class="pt">LIVE UP / DOWN SIGNAL</div>
+<div class="pt">LOCKED UP / DOWN SIGNAL</div>
 <div id="result" class="signal">
 <div class="arrow">⌛</div>
 <div class="direction">WAIT</div>
 <div class="callput">WAITING FOR DATA</div>
-<div class="pair">Collecting live ticks</div>
-<div class="hint">Press START to request a scan</div>
+<div class="pair">Waiting for completed M1 candles</div>
+<div class="hint">Signal stays fixed during its M1 candle</div>
 </div>
 <div class="stats">
 <div class="stat"><span>SIGNAL TYPE</span><b id="kind">WAIT</b></div>
-<div class="stat"><span>MOMENTUM SCORE</span><b id="confidence">--</b></div>
+<div class="stat"><span>ENGINE SCORE</span><b id="confidence">--</b></div>
 <div class="stat"><span>PAIR</span><b id="selected">--</b></div>
 <div class="stat"><span>ENTRY TIMER</span><b id="entry">--</b></div>
 </div>
@@ -555,7 +485,7 @@ footer{text-align:center;color:#8498b0;font-size:10px;padding:20px}
 <div class="stat"><span>SAVED CANDLES</span><b id="candles">0</b></div>
 <div class="stat"><span>LIVE TICKS</span><b id="ticks">0</b></div>
 <div class="stat"><span>PAIRS SCANNED</span><b id="scanned">0</b></div>
-<div class="stat"><span>CONFIRMED READY</span><b id="ready">0</b></div>
+<div class="stat"><span>READY</span><b id="ready">0</b></div>
 <div class="stat"><span>UP</span><b id="up" class="green">0</b></div>
 <div class="stat"><span>DOWN</span><b id="down" class="red">0</b></div>
 <div class="stat"><span>SCAN CYCLES</span><b id="cycles">0</b></div>
@@ -563,7 +493,7 @@ footer{text-align:center;color:#8498b0;font-size:10px;padding:20px}
 </section>
 
 <section class="panel">
-<div class="pt">SIGNAL LIST</div>
+<div class="pt">LOCKED SIGNAL LIST</div>
 <div class="tablewrap">
 <table>
 <thead><tr><th>PAIR</th><th>DIRECTION</th><th>SCORE</th><th>TYPE</th></tr></thead>
@@ -586,8 +516,9 @@ footer{text-align:center;color:#8498b0;font-size:10px;padding:20px}
 <div class="pt">SYSTEM DIAGNOSTICS</div>
 <p id="telegram" class="muted">Telegram: checking...</p>
 <pre id="error">No errors reported.</pre>
-<p class="muted">EARLY MOMENTUM is a short-term market movement estimate, not a confirmed prediction. Confirmed signals require completed candles and engine agreement. No auto trading. No guaranteed results.</p>
+<p class="muted">Signals are based on completed M1 candles and hybrid engine agreement. A locked signal does not change during the same M1 entry candle. WAIT means no confirmed direction. No auto trading. No guaranteed results.</p>
 </section>
+
 <footer>QX QUANT · SIGNAL ONLY · NO AUTO TRADING</footer>
 </main>
 
@@ -609,17 +540,17 @@ async function scanNow(){
  b.textContent="SCANNING...";
  try{
   await post("/api/generate");
-  $("message").textContent="Scan requested. Reading live market movement...";
+  $("message").textContent="Scan requested. Checking completed M1 candles...";
   await load();
-  setTimeout(load,900);
-  setTimeout(load,2200);
+  setTimeout(load,1000);
+  setTimeout(load,2500);
  }catch(e){
   $("message").textContent=String(e);
  }finally{
   setTimeout(()=>{
    b.disabled=false;
    b.textContent="⚡ START / GET SIGNAL";
-  },1200);
+  },1500);
  }
 }
 
@@ -627,16 +558,19 @@ async function toggleRun(){
  try{
   await post(lastRunning?"/api/stop":"/api/start");
   await load();
- }catch(e){$("error").textContent=String(e)}
+ }catch(e){
+  $("error").textContent=String(e);
+ }
 }
 
 function showWait(message){
- $("result").className="signal";
- $("result").querySelector(".arrow").textContent="⌛";
- $("result").querySelector(".direction").textContent="WAIT";
- $("result").querySelector(".callput").textContent="NO LIVE DIRECTION";
- $("result").querySelector(".pair").textContent=message||"Waiting for ticks";
- $("result").querySelector(".hint").textContent="Check live feed connection";
+ const box=$("result");
+ box.className="signal";
+ box.querySelector(".arrow").textContent="⌛";
+ box.querySelector(".direction").textContent="WAIT";
+ box.querySelector(".callput").textContent="NO CONFIRMED SIGNAL";
+ box.querySelector(".pair").textContent=message||"Waiting for closed M1 candles";
+ box.querySelector(".hint").textContent="No forced UP/DOWN prediction";
  $("kind").textContent="WAIT";
  $("confidence").textContent="--";
  $("selected").textContent="--";
@@ -684,13 +618,14 @@ function render(d){
 
  if(best){
   const up=best.direction==="UP";
-  $("result").className="signal "+(up?"up":"down");
-  $("result").querySelector(".arrow").textContent=up?"⬆":"⬇";
-  $("result").querySelector(".direction").textContent=best.direction;
-  $("result").querySelector(".callput").textContent=up?"CALL":"PUT";
-  $("result").querySelector(".pair").textContent=best.pair;
-  $("result").querySelector(".hint").textContent=best.type||"LIVE SIGNAL";
-  $("kind").textContent=best.type||"LIVE";
+  const box=$("result");
+  box.className="signal "+(up?"up":"down");
+  box.querySelector(".arrow").textContent=up?"⬆":"⬇";
+  box.querySelector(".direction").textContent=best.direction;
+  box.querySelector(".callput").textContent=up?"CALL":"PUT";
+  box.querySelector(".pair").textContent=best.pair;
+  box.querySelector(".hint").textContent="LOCKED UNTIL NEXT M1 CANDLE";
+  $("kind").textContent=best.type||"LOCKED M1";
   $("confidence").textContent=(best.confidence??"--")+"%";
   $("selected").textContent=best.pair;
   $("entry").textContent=best.entry_in==null?"--":best.entry_in+" sec";
@@ -705,11 +640,11 @@ function render(d){
   const tr=body.insertRow();
   const td=tr.insertCell();
   td.colSpan=4;
-  td.textContent="No direction yet";
+  td.textContent="No confirmed direction — WAIT";
  }else{
   rows.forEach(s=>{
    const tr=body.insertRow();
-   [s.pair,s.direction,(s.confidence??0)+"%",s.type||"EARLY"].forEach((v,i)=>{
+   [s.pair,s.direction,(s.confidence??0)+"%",s.type||"LOCKED"].forEach((v,i)=>{
     const td=tr.insertCell();
     td.textContent=v;
     if(i===1)td.className=s.direction==="UP"?"green":"red";
@@ -761,7 +696,12 @@ setInterval(load,2000);
 
 class Handler(BaseHTTPRequestHandler):
 
-    def send_data(self, data, content_type="application/json; charset=utf-8", status=200):
+    def send_data(
+        self,
+        data,
+        content_type="application/json; charset=utf-8",
+        status=200,
+    ):
         body = data.encode("utf-8") if isinstance(data, str) else json.dumps(
             data, ensure_ascii=False
         ).encode("utf-8")
@@ -777,17 +717,22 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
 
         if parsed.path in ("/", "/index.html"):
-            return self.send_data(HTML, "text/html; charset=utf-8")
+            return self.send_data(
+                HTML,
+                "text/html; charset=utf-8",
+            )
 
         if parsed.path == "/health":
             return self.send_data({
                 "ok": True,
-                "engine": "hybrid-live-momentum",
-                "timeframe": "M1"
+                "engine": "hybrid-m1-lock",
+                "timeframe": "M1",
             })
 
         if parsed.path == "/api/state":
-            selected = parse_qs(parsed.query).get("pair", ["ALL"])[0]
+            selected = parse_qs(parsed.query).get(
+                "pair", ["ALL"]
+            )[0]
             return self.send_data(bot.state(selected))
 
         if parsed.path == "/api/candles":
@@ -795,7 +740,10 @@ class Handler(BaseHTTPRequestHandler):
             pair = q.get("pair", [""])[0]
 
             try:
-                limit = max(10, min(200, int(q.get("limit", ["80"])[0])))
+                limit = max(
+                    10,
+                    min(200, int(q.get("limit", ["80"])[0])),
+                )
             except ValueError:
                 limit = 80
 
@@ -805,7 +753,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_data({
                 "pair": pair,
                 "period": PERIOD,
-                "candles": bot.candles(pair, limit)
+                "candles": bot.candles(pair, limit),
             })
 
         self.send_error(404)
@@ -818,27 +766,39 @@ class Handler(BaseHTTPRequestHandler):
             bot.request_scan.set()
             return self.send_data({
                 "ok": True,
-                "message": "Instant scan requested"
+                "message": "M1 scan requested",
             })
 
         if path == "/api/stop":
             bot.running = False
             bot.request_scan.clear()
-            return self.send_data({"ok": True, "running": False})
+            return self.send_data({
+                "ok": True,
+                "running": False,
+            })
 
         if path == "/api/telegram-test":
-            if not telegram_ready():
-                return self.send_data(
-                    {"ok": False, "error": "Telegram not configured"},
-                    status=400
-                )
-
             try:
-                return self.send_data({"ok": bool(send_test())})
+                if not telegram_ready():
+                    return self.send_data(
+                        {
+                            "ok": False,
+                            "error": "Telegram not configured",
+                        },
+                        status=400,
+                    )
+
+                return self.send_data({
+                    "ok": bool(send_test()),
+                })
+
             except Exception as exc:
                 return self.send_data(
-                    {"ok": False, "error": str(exc)},
-                    status=500
+                    {
+                        "ok": False,
+                        "error": str(exc),
+                    },
+                    status=500,
                 )
 
         self.send_error(404)
@@ -851,18 +811,22 @@ def main():
     threading.Thread(
         target=bot.feed_loop,
         daemon=True,
-        name="market-feed"
+        name="market-feed",
     ).start()
 
     threading.Thread(
         target=bot.scan_loop,
         daemon=True,
-        name="scanner"
+        name="scanner",
     ).start()
 
     server = ThreadingHTTPServer((HOST, PORT), Handler)
 
-    print("QX QUANT INSTANT DASHBOARD STARTED:", PORT, flush=True)
+    print(
+        "QX QUANT STABLE M1 DASHBOARD STARTED:",
+        PORT,
+        flush=True,
+    )
 
     try:
         server.serve_forever()
