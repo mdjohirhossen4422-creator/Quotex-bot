@@ -1,33 +1,24 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""QX 100-Sensor Adaptive Hybrid Scanner.
+Signal-only. The 100 votes are parameterized technical sensors, not 100 independent AIs.
+No win-rate or profit guarantee. Closed candles only.
 """
-Quotex OTC M1 Hybrid Scanner
-Signal-only analysis. No auto-trading.
-Requires the existing candle_store.py with CandleStore and PERIODS.
-"""
-
 from __future__ import annotations
-
-import math
-import time
+import json, math, os
 from dataclasses import dataclass, asdict
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 try:
     from candle_store import PERIODS
 except Exception:
     PERIODS = [60]
 
-try:
-    from payout import DEFAULT_PAYOUT
-except Exception:
-    DEFAULT_PAYOUT = 0.82
-
-# Start analysis after 30 completed candles. EMA50 is optional during warm-up.
+SENSOR_COUNT = 100
+FAMILIES = ("trend","momentum","rsi","macd","breakout","candle","structure","volatility","mean_reversion","tick_pressure")
+WEIGHTS_PATH = os.environ.get("AI_WEIGHTS_PATH", "data/ai_sensor_weights.json")
 MIN_CANDLES = 30
-MIN_READY = 5
-MIN_AGREEMENT = 0.65
-MIN_CONFIDENCE = 0.58
-ENGINE_COUNT = 16
-
+MIN_AGREEMENT = 0.56
+MIN_CONFIDENCE = 0.52
 
 @dataclass
 class Analysis:
@@ -38,399 +29,259 @@ class Analysis:
     agreement: float = 0.0
     calls: int = 0
     puts: int = 0
-    neutral: int = 0
+    neutral: int = SENSOR_COUNT
     ready: int = 0
-    total: int = ENGINE_COUNT
-    reason: str = "WAIT — NOT ENOUGH CONFIRMED CANDLES"
-    values: Optional[dict] = None
+    total: int = SENSOR_COUNT
+    reason: str = "WAIT — NOT ENOUGH COMPLETED CANDLES"
+    values: dict | None = None
+    def to_dict(self): return asdict(self)
 
-    def to_dict(self):
-        return asdict(self)
-
-
-def _get(obj: Any, *names: str, default=None):
-    for name in names:
-        if isinstance(obj, dict) and name in obj:
-            return obj[name]
-        if hasattr(obj, name):
-            return getattr(obj, name)
+def _get(x, *keys, default=None):
+    if isinstance(x, dict):
+        for k in keys:
+            if k in x: return x[k]
+    for k in keys:
+        if hasattr(x,k): return getattr(x,k)
     return default
 
-
-def _num(value, default=None):
+def _num(v, default=None):
     try:
-        x = float(value)
-        if math.isfinite(x):
-            return x
-    except (TypeError, ValueError):
-        pass
-    return default
+        n=float(v)
+        return n if math.isfinite(n) else default
+    except (TypeError,ValueError): return default
 
-
-def _normalize_candles(raw: Any) -> List[dict]:
-    if raw is None:
-        return []
-    if isinstance(raw, dict):
-        # Some stores return {"candles": [...]} or a mapping keyed by index.
-        nested = raw.get("candles")
-        if isinstance(nested, (list, tuple)):
-            raw = nested
+def _normalize_candles(raw):
+    if raw is None: return []
+    if isinstance(raw,dict): raw=raw.get("candles",[raw])
+    out=[]
+    for x in raw:
+        # CandleStore rows: [timestamp, open, close, high, low]
+        if isinstance(x,(list,tuple)) and len(x)>=5:
+            ts,o,c,h,l=x[:5]
         else:
-            raw = [raw]
-    out = []
-    for item in raw:
-        o = _num(_get(item, "open", "o"))
-        h = _num(_get(item, "high", "h"))
-        l = _num(_get(item, "low", "l"))
-        c = _num(_get(item, "close", "c"))
-        if None in (o, h, l, c):
-            continue
-        if h < l:
-            h, l = l, h
-        h = max(h, o, c)
-        l = min(l, o, c)
-        out.append({
-            "open": o, "high": h, "low": l, "close": c,
-            "volume": _num(_get(item, "volume", "v"), 0.0) or 0.0,
-            "timestamp": _get(item, "timestamp", "time", "ts", default=0),
-        })
-    out.sort(key=lambda x: x["timestamp"] or 0)
-    # Remove duplicate timestamps, keeping the latest record.
-    dedup = {}
-    for candle in out:
-        key = candle["timestamp"]
-        if key:
-            dedup[key] = candle
-        else:
-            dedup[(len(dedup), candle["close"])] = candle
+            ts=_get(x,"timestamp","time","ts",default=0)
+            o=_get(x,"open","o"); c=_get(x,"close","c")
+            h=_get(x,"high","h"); l=_get(x,"low","l")
+        ts=_num(ts,0); o=_num(o); c=_num(c); h=_num(h); l=_num(l)
+        if None in (o,c,h,l) or min(o,c,h,l)<=0: continue
+        h=max(h,o,c); l=min(l,o,c)
+        out.append({"timestamp":ts,"open":o,"close":c,"high":h,"low":l})
+    out.sort(key=lambda z:z["timestamp"])
+    dedup={}
+    for i,x in enumerate(out):
+        dedup[x["timestamp"] if x["timestamp"] else ("row",i)]=x
     return list(dedup.values())
 
+def _ema(v,p):
+    if len(v)<p:return None
+    a=2/(p+1); r=sum(v[:p])/p
+    for z in v[p:]:r=z*a+r*(1-a)
+    return r
 
-def _ema(values: Sequence[float], period: int) -> Optional[float]:
-    if len(values) < period:
-        return None
-    alpha = 2.0 / (period + 1.0)
-    result = sum(values[:period]) / period
-    for value in values[period:]:
-        result = value * alpha + result * (1.0 - alpha)
-    return result
+def _rsi(v,p=14):
+    if len(v)<p+1:return None
+    d=[v[i]-v[i-1] for i in range(1,len(v))][-p:]
+    g=sum(max(x,0) for x in d)/p; loss=sum(max(-x,0) for x in d)/p
+    if loss==0:return 100.0 if g else 50.0
+    return 100-100/(1+g/loss)
 
-
-def _rsi(values: Sequence[float], period: int = 14) -> Optional[float]:
-    if len(values) < period + 1:
-        return None
-    changes = [values[i] - values[i - 1] for i in range(1, len(values))]
-    gains = [max(x, 0.0) for x in changes[-period:]]
-    losses = [max(-x, 0.0) for x in changes[-period:]]
-    avg_gain = sum(gains) / period
-    avg_loss = sum(losses) / period
-    if avg_loss == 0:
-        return 100.0 if avg_gain > 0 else 50.0
-    rs = avg_gain / avg_loss
-    return 100.0 - (100.0 / (1.0 + rs))
-
-
-def _vote(direction: str, strength: float, reason: str) -> dict:
-    direction = direction if direction in ("CALL", "PUT") else "NEUTRAL"
-    return {"vote": direction, "direction": direction, "strength": round(max(0, min(1, strength)), 3), "reason": reason}
-
-
-def _engine_votes(candles: List[dict]) -> Dict[str, dict]:
-    closes = [x["close"] for x in candles]
-    opens = [x["open"] for x in candles]
-    highs = [x["high"] for x in candles]
-    lows = [x["low"] for x in candles]
-    last = candles[-1]
-    prev = candles[-2]
-    c, o, h, l = last["close"], last["open"], last["high"], last["low"]
-    body = c - o
-    rng = max(h - l, 1e-12)
-    body_ratio = abs(body) / rng
-    recent = closes[-10:]
-    delta = c - closes[-6] if len(closes) >= 6 else c - closes[0]
-    ema9, ema21, ema50 = _ema(closes, 9), _ema(closes, 21), _ema(closes, 50)
-    rsi = _rsi(closes, 14)
-    votes = {}
-
-    def add(name, direction, strength, why):
-        votes[name] = _vote(direction, strength, why)
-
-    # 1. Candle momentum
-    add("candle_momentum", "CALL" if body > 0 else "PUT" if body < 0 else "NEUTRAL",
-        min(1, body_ratio), "শেষ ক্যান্ডেলের body direction")
-
-    # 2. EMA 9/21
-    add("ema_9_21", "CALL" if ema9 and ema21 and ema9 > ema21 else
-        "PUT" if ema9 and ema21 and ema9 < ema21 else "NEUTRAL",
-        0.72 if ema9 and ema21 else 0, "EMA 9 বনাম EMA 21")
-
-    # 3. EMA 21 trend
-    add("ema_21_slope", "CALL" if ema21 and c > ema21 else
-        "PUT" if ema21 and c < ema21 else "NEUTRAL",
-        0.62 if ema21 else 0, "Price বনাম EMA 21")
-
-    # 4. EMA 50 (only when enough candles exist)
-    add("ema_50_trend", "CALL" if ema50 and c > ema50 else
-        "PUT" if ema50 and c < ema50 else "NEUTRAL",
-        0.68 if ema50 else 0, "EMA 50 trend; warm-up হলে neutral")
-
-    # 5. RSI
-    if rsi is None:
-        rd = "NEUTRAL"
-    elif rsi >= 55:
-        rd = "CALL"
-    elif rsi <= 45:
-        rd = "PUT"
-    else:
-        rd = "NEUTRAL"
-    add("rsi_momentum", rd, 0.65 if rsi is not None else 0, f"RSI={rsi:.1f}" if rsi is not None else "RSI warm-up")
-
-    # 6. MACD-like EMA spread
-    e12, e26 = _ema(closes, 12), _ema(closes, 26)
-    md = "CALL" if e12 and e26 and e12 > e26 else "PUT" if e12 and e26 and e12 < e26 else "NEUTRAL"
-    add("macd_trend", md, 0.66 if e12 and e26 else 0, "EMA 12/26 spread")
-
-    # 7. Recent price slope
-    add("price_slope", "CALL" if delta > 0 else "PUT" if delta < 0 else "NEUTRAL",
-        0.60, "শেষ কয়েকটি close-এর পরিবর্তন")
-
-    # 8. Breakout
-    prior_high, prior_low = max(highs[-11:-1]), min(lows[-11:-1])
-    bd = "CALL" if c > prior_high else "PUT" if c < prior_low else "NEUTRAL"
-    add("range_breakout", bd, 0.78 if bd != "NEUTRAL" else 0.35, "শেষ 10 candle range breakout")
-
-    # 9. Support / resistance proximity rejection
-    support, resistance = min(lows[-20:]), max(highs[-20:])
-    near_support = (c - support) / max(c, 1e-12) < 0.0008
-    near_resistance = (resistance - c) / max(c, 1e-12) < 0.0008
-    sr = "CALL" if near_support and c >= o else "PUT" if near_resistance and c <= o else "NEUTRAL"
-    add("support_resistance", sr, 0.58 if sr != "NEUTRAL" else 0.25, "20-candle support/resistance")
-
-    # 10. Bollinger-style location
-    window = closes[-20:]
-    mean = sum(window) / len(window)
-    variance = sum((x - mean) ** 2 for x in window) / len(window)
-    sd = math.sqrt(variance)
-    bb = "CALL" if c > mean + 0.15 * sd else "PUT" if c < mean - 0.15 * sd else "NEUTRAL"
-    add("bollinger_position", bb, 0.55, "20-candle mean and volatility band")
-
-    # 11. Candle strength / close location
-    close_pos = (c - l) / rng
-    cd = "CALL" if close_pos >= 0.70 and body > 0 else "PUT" if close_pos <= 0.30 and body < 0 else "NEUTRAL"
-    add("candle_strength", cd, 0.66 if cd != "NEUTRAL" else 0.25, "Close location in candle")
-
-    # 12. Consecutive candle pressure
-    last3 = candles[-3:]
-    up3 = sum(1 for x in last3 if x["close"] > x["open"])
-    dn3 = sum(1 for x in last3 if x["close"] < x["open"])
-    add("three_candle_pressure", "CALL" if up3 >= 2 else "PUT" if dn3 >= 2 else "NEUTRAL",
-        0.58, "শেষ 3 candle pressure")
-
-    # 13. Higher-high / lower-low structure
-    hh = highs[-1] > highs[-2] and lows[-1] >= lows[-2]
-    ll = lows[-1] < lows[-2] and highs[-1] <= highs[-2]
-    add("market_structure", "CALL" if hh else "PUT" if ll else "NEUTRAL",
-        0.62 if hh or ll else 0.25, "Higher-high / lower-low structure")
-
-    # 14. Pullback continuation
-    pullback = (ema9 is not None and ema21 is not None and
-                ((ema9 > ema21 and c >= ema9 and prev["close"] < prev["open"]) or
-                 (ema9 < ema21 and c <= ema9 and prev["close"] > prev["open"])))
-    pd = "CALL" if pullback and ema9 > ema21 else "PUT" if pullback and ema9 < ema21 else "NEUTRAL"
-    add("pullback_continuation", pd, 0.57 if pullback else 0.25, "Trend pullback continuation")
-
-    # 15. Volatility expansion
-    avg_range = sum((x["high"] - x["low"]) for x in candles[-11:-1]) / 10
-    vd = "CALL" if rng > avg_range * 1.25 and body > 0 else "PUT" if rng > avg_range * 1.25 and body < 0 else "NEUTRAL"
-    add("volatility_expansion", vd, 0.61 if vd != "NEUTRAL" else 0.25, "Range expansion with candle direction")
-
-    # 16. Fast/slow consensus
-    fast = sum(1 for key in ("candle_momentum", "price_slope", "candle_strength", "three_candle_pressure")
-               if votes[key]["vote"] == "CALL")
-    fast_put = sum(1 for key in ("candle_momentum", "price_slope", "candle_strength", "three_candle_pressure")
-                   if votes[key]["vote"] == "PUT")
-    slow = sum(1 for key in ("ema_9_21", "ema_21_slope", "ema_50_trend", "macd_trend")
-               if votes[key]["vote"] == "CALL")
-    slow_put = sum(1 for key in ("ema_9_21", "ema_21_slope", "ema_50_trend", "macd_trend")
-                   if votes[key]["vote"] == "PUT")
-    consensus = "CALL" if fast >= 3 and slow >= 2 else "PUT" if fast_put >= 3 and slow_put >= 2 else "NEUTRAL"
-    add("fast_slow_consensus", consensus, 0.70 if consensus != "NEUTRAL" else 0.25,
-        "Fast and slow engine agreement")
-    return votes
-
-
-def analyze_16(candles: Sequence[dict], min_candles: int = MIN_CANDLES) -> Analysis:
-    data = _normalize_candles(candles)
-    count = len(data)
-    if count < min_candles:
-        return Analysis(reason=f"WAIT — {count}/{min_candles} COMPLETED CANDLES")
-    if count < 3:
-        return Analysis(reason="WAIT — NOT ENOUGH DATA")
-    votes = _engine_votes(data)
-    active = [v for v in votes.values() if v["vote"] in ("CALL", "PUT")]
-    calls = sum(1 for v in active if v["vote"] == "CALL")
-    puts = sum(1 for v in active if v["vote"] == "PUT")
-    neutral = len(votes) - len(active)
-    ready = len(active)
-    if ready < MIN_READY:
-        return Analysis(enough=True, calls=calls, puts=puts, neutral=neutral,
-                        ready=ready, reason="WAIT — TOO FEW ACTIVE ENGINE VOTES",
-                        values={"engine_votes": votes})
-    winner = "CALL" if calls > puts else "PUT" if puts > calls else "NEUTRAL"
-    agreement = max(calls, puts) / max(ready, 1)
-    strengths = [v["strength"] for v in active if v["vote"] == winner]
-    confidence = (sum(strengths) / len(strengths)) * agreement if strengths and winner != "NEUTRAL" else 0
-    action = winner if agreement >= MIN_AGREEMENT and confidence >= MIN_CONFIDENCE and abs(calls - puts) >= 3 else "NEUTRAL"
-    direction = "UP" if action == "CALL" else "DOWN" if action == "PUT" else "WAIT"
-    reason = (f"{action} — {max(calls, puts)}/{ready} active votes agree"
-              if action != "NEUTRAL" else
-              f"WAIT — agreement {agreement:.0%}, confidence {confidence:.0%}")
-    return Analysis(True, action, direction, round(confidence, 3), round(agreement, 3),
-                    calls, puts, neutral, ready, ENGINE_COUNT, reason,
-                    {"engine_votes": votes})
-
-
-def analyze_hybrid(candles, confidence_threshold=MIN_CONFIDENCE, min_agreement=MIN_AGREEMENT):
-    result = analyze_16(candles)
-    if result.action in ("CALL", "PUT") and (
-        result.confidence < confidence_threshold or result.agreement < min_agreement
-    ):
-        result.action, result.direction = "NEUTRAL", "WAIT"
-        result.reason = "WAIT — HYBRID FILTER"
-    return result
-
-
-def _parse_series_item(item):
-    if isinstance(item, dict):
-        asset = _get(item, "asset", "symbol", "pair", "name")
-        period = _get(item, "period", "timeframe", default=60)
-        return asset, int(period or 60)
-    if isinstance(item, (tuple, list)) and len(item) >= 2:
-        return item[0], int(item[1] or 60)
-    return None, 60
-
-
-def _load_series(store, asset, period, limit=5000):
-    # Support the known CandleStore.load signatures without masking data errors.
+def _weights():
     try:
-        raw = store.load(asset, period, limit=limit)
+        with open(WEIGHTS_PATH,encoding="utf-8") as f: data=json.load(f)
+        return {k:max(.5,min(1.5,float(data.get(k,1)))) for k in FAMILIES}
+    except Exception:return {k:1.0 for k in FAMILIES}
+
+def _save_weights(w):
+    try:
+        os.makedirs(os.path.dirname(WEIGHTS_PATH) or ".",exist_ok=True)
+        tmp=WEIGHTS_PATH+".tmp"
+        with open(tmp,"w",encoding="utf-8") as f:json.dump(w,f,indent=2)
+        os.replace(tmp,WEIGHTS_PATH)
+    except Exception:pass
+
+def _learn_outcome(asset, latest, prior):
+    if not prior or not latest:return
+    if prior.get("evaluated_ts")==latest["timestamp"]:return
+    entry=prior.get("entry_close"); direction=prior.get("direction")
+    if entry is None or direction not in ("CALL","PUT"):return
+    move=latest["close"]-float(entry)
+    if move==0:return
+    weights=_weights()
+    for fam,vote in prior.get("family_votes",{}).items():
+        if fam not in weights or vote not in ("CALL","PUT"):continue
+        good=(move>0 and vote=="CALL") or (move<0 and vote=="PUT")
+        weights[fam]=max(.5,min(1.5,weights[fam]+(.015 if good else -.012)))
+    _save_weights(weights)
+    try:
+        os.makedirs("data",exist_ok=True)
+        with open("data/ai_sensor_results.jsonl","a",encoding="utf-8") as f:
+            f.write(json.dumps({"asset":asset,"direction":direction,"won":
+                ((move>0 and direction=="CALL") or (move<0 and direction=="PUT")),
+                "entry":entry,"exit":latest["close"],"timestamp":latest["timestamp"]})+"\n")
+    except Exception:pass
+
+def _sensor_votes(c):
+    closes=[x["close"] for x in c]; highs=[x["high"] for x in c]; lows=[x["low"] for x in c]
+    last=c[-1]; body=last["close"]-last["open"]
+    rng=max(last["high"]-last["low"],1e-12); body_ratio=min(1,abs(body)/rng)
+    close_pos=(last["close"]-last["low"])/rng
+    votes=[]; families={}
+    def push(fam,d,strength=.58):
+        if d in ("CALL","PUT"):
+            votes.append({"family":fam,"vote":d,"strength":max(.1,min(1,float(strength)))})
+    for p in (5,7,9,12,15,18,21,26,34,50):
+        e=_ema(closes,p); push("trend","CALL" if e and closes[-1]>e else "PUT" if e and closes[-1]<e else None)
+    for n in (2,3,4,5,6,7,8,9,10,12):
+        d=closes[-1]-closes[-min(n+1,len(closes))]
+        push("momentum","CALL" if d>0 else "PUT" if d<0 else None,.62)
+    for p in (7,9,10,12,14,16,18,20,22,24):
+        r=_rsi(closes,p)
+        push("rsi","CALL" if r is not None and 52<=r<=72 else "PUT" if r is not None and 28<=r<=48 else None,.62)
+    for fast,slow in ((5,13),(6,15),(7,17),(8,18),(9,21),(10,22),(12,26),(13,30),(15,34),(18,40)):
+        a,b=_ema(closes,fast),_ema(closes,slow)
+        push("macd","CALL" if a and b and a>b else "PUT" if a and b and a<b else None,.65)
+    for n in (5,6,7,8,9,10,12,14,16,20):
+        hi=max(highs[-n-1:-1]); lo=min(lows[-n-1:-1])
+        push("breakout","CALL" if closes[-1]>hi else "PUT" if closes[-1]<lo else None,.78)
+    for t in (.50,.55,.60,.65,.70,.75,.80,.85,.90,.95):
+        d="CALL" if body>0 and close_pos>=t else "PUT" if body<0 and close_pos<=(1-t) else None
+        push("candle",d,body_ratio)
+    for n in (2,3,4,5,6,7,8,9,10,12):
+        hh=closes[-1]>max(highs[-n-1:-1]); ll=closes[-1]<min(lows[-n-1:-1])
+        push("structure","CALL" if hh else "PUT" if ll else None,.7)
+    for n in (3,4,5,6,7,8,9,10,12,14):
+        base=sum(c[i]["high"]-c[i]["low"] for i in range(-n-1,-1))/n
+        push("volatility","CALL" if rng>base*1.2 and body>0 else "PUT" if rng>base*1.2 and body<0 else None,.66)
+    for n in (5,6,7,8,9,10,12,14,16,20):
+        hi=max(highs[-n:]); lo=min(lows[-n:]); pos=(closes[-1]-lo)/max(hi-lo,1e-12)
+        push("mean_reversion","CALL" if pos<.15 and body>0 else "PUT" if pos>.85 and body<0 else None,.57)
+    for n in (2,3,4,5,6,7,8,9,10,12):
+        seg=c[-n:]; up=sum(x["close"]>x["open"] for x in seg); dn=sum(x["close"]<x["open"] for x in seg)
+        push("tick_pressure","CALL" if up/n>=.65 else "PUT" if dn/n>=.65 else None,.6)
+    weights=_weights()
+    for fam in FAMILIES:
+        group=[x for x in votes if x["family"]==fam]
+        if group:
+            a=sum(x["strength"] for x in group if x["vote"]=="CALL")
+            b=sum(x["strength"] for x in group if x["vote"]=="PUT")
+            families[fam]="CALL" if a>b else "PUT" if b>a else "NEUTRAL"
+    wc=sum(weights[x["family"]]*x["strength"] for x in votes if x["vote"]=="CALL")
+    wp=sum(weights[x["family"]]*x["strength"] for x in votes if x["vote"]=="PUT")
+    return votes,families,wc,wp,weights
+
+def analyze_100(candles,min_candles=MIN_CANDLES):
+    data=_normalize_candles(candles); n=len(data)
+    if n<min_candles:return Analysis(reason=f"WAIT — {n}/{min_candles} COMPLETED M1 CANDLES")
+    votes,families,wc,wp,weights=_sensor_votes(data)
+    calls=sum(x["vote"]=="CALL" for x in votes); puts=sum(x["vote"]=="PUT" for x in votes)
+    ready=len(votes); winner="CALL" if wc>wp else "PUT" if wp>wc else "NEUTRAL"
+    agreement=max(wc,wp)/max(wc+wp,1e-9)
+    winning=[x["strength"] for x in votes if x["vote"]==winner]
+    strength=sum(winning)/len(winning) if winning else 0
+    fams=[v for v in families.values() if v in ("CALL","PUT")]
+    fam_agree=sum(v==winner for v in fams)/len(fams) if fams and winner!="NEUTRAL" else 0
+    confidence=min(1,.55*agreement+.25*strength+.20*fam_agree)
+    action=winner if winner!="NEUTRAL" and agreement>=MIN_AGREEMENT and confidence>=MIN_CONFIDENCE and fam_agree>=.6 else "NEUTRAL"
+    direction="UP" if action=="CALL" else "DOWN" if action=="PUT" else "WAIT"
+    reason=(f"{action} — {max(calls,puts)}/{ready} active sensors; {fam_agree:.0%} family agreement"
+            if action!="NEUTRAL" else f"WAIT — sensor agreement {agreement:.0%}; family agreement {fam_agree:.0%}")
+    return Analysis(True,action,direction,round(confidence,3),round(agreement,3),calls,puts,
+        SENSOR_COUNT-ready,ready,SENSOR_COUNT,reason,{"sensor_votes":votes,"family_votes":families,
+        "family_weights":weights,"family_agreement":round(fam_agree,3)})
+
+def analyze_hybrid(candles,confidence_threshold=MIN_CONFIDENCE,min_agreement=MIN_AGREEMENT):
+    r=analyze_100(candles)
+    if r.action in ("CALL","PUT") and (r.confidence<confidence_threshold or r.agreement<min_agreement):
+        r.action="NEUTRAL";r.direction="WAIT";r.reason="WAIT — ADAPTIVE CONSENSUS FILTER"
+    return r
+
+def _parse_series_item(x):
+    if isinstance(x,dict):return _get(x,"asset","symbol","pair","name"),int(_get(x,"period","timeframe",default=60) or 60)
+    if isinstance(x,(list,tuple)) and len(x)>=2:return x[0],int(x[1] or 60)
+    return None,60
+
+def _load_series(store,asset,period,limit=500):
+    try:raw=store.load(asset,period,limit=limit)
     except TypeError:
-        try:
-            raw = store.load(asset, period, limit)
-        except TypeError:
-            raw = store.load(asset, period)
+        try:raw=store.load(asset,period,limit)
+        except TypeError:raw=store.load(asset,period)
     return _normalize_candles(raw)
 
-
-def scan_all(store, periods=None, engine="hybrid", top=200, include_neutral=True,
-             min_candles=0, expiry_candles=1, skip_dead=False, gate=False,
-             gate_threshold=0.55, payout=DEFAULT_PAYOUT):
-    selected_periods = [int(x) for x in (periods or PERIODS or [60])]
-    rows = []
-    scanned = ready_count = waiting = 0
-    errors = []
-
+def scan_all(store,periods=None,engine="adaptive",top=200,include_neutral=True,**kwargs):
+    selected=[int(x) for x in (periods or PERIODS or [60])]
     try:
-        series = store.series(min_candles=0)
-    except TypeError:
-        series = store.series()
+        try:series=store.series(min_candles=0)
+        except TypeError:series=store.series()
     except Exception as exc:
-        return {
-            "engine": "16-FAMILY HYBRID", "periods": selected_periods,
-            "scanned": 0, "ready": 0, "waiting": 0, "signal_count": 0,
-            "signals": [], "error": f"STORE SERIES ERROR: {exc}"
-        }
-
-    available = []
-    for item in series or []:
-        asset, period = _parse_series_item(item)
-        if asset and period in selected_periods:
-            available.append((str(asset), period))
-
-    for asset, period in available:
-        scanned += 1
+        return {"engine":"100-SENSOR ADAPTIVE HYBRID","periods":selected,"scanned":0,"ready":0,
+                "waiting":0,"signal_count":0,"signals":[],"error":f"STORE SERIES ERROR: {exc}"}
+    available=[]
+    for x in series or []:
+        asset,period=_parse_series_item(x)
+        if asset and period in selected:available.append((str(asset),period))
+    rows=[];scanned=ready=waiting=0;errors=[]
+    for asset,period in available:
+        scanned+=1
         try:
-            candles = _load_series(store, asset, period)
-            count = len(candles)
-            if count < MIN_CANDLES:
-                waiting += 1
+            candles=_load_series(store,asset,period); count=len(candles)
+            if count<MIN_CANDLES:
+                waiting+=1
                 if include_neutral:
-                    rows.append({
-                        "symbol": asset, "asset": asset, "period": period,
-                        "action": "NEUTRAL", "signal": "WAIT", "direction": "WAIT",
-                        "score": 0, "confidence": 0, "agreement": 0,
-                        "candles": count, "ready": False,
-                        "reason": f"WAIT — {count}/{MIN_CANDLES} COMPLETED CANDLES",
-                        "values": {"engine_votes": {}},
-                    })
+                    rows.append({"symbol":asset,"asset":asset,"pair":asset,"period":period,"action":"NEUTRAL",
+                      "signal":"WAIT","direction":"WAIT","confidence":0,"score":0,"agreement":0,
+                      "candles":count,"enough":False,"ready":False,"reason":f"WAIT — {count}/{MIN_CANDLES} COMPLETED CANDLES",
+                      "engine_votes":{},"values":{}})
                 continue
-
-            result = analyze_hybrid(candles)
-            ready_count += 1
-            values = result.values or {}
-            action = result.action
-            row = {
-                "symbol": asset, "asset": asset, "pair": asset, "period": period,
-                "action": action, "signal": result.direction,
-                "direction": result.direction, "score": result.confidence,
-                "confidence": result.confidence, "agreement": result.agreement,
-                "bull": result.calls, "bear": result.puts,
-                "calls": result.calls, "puts": result.puts,
-                "neutral": result.neutral, "ready": True,
-                "ready_engines": result.ready, "total_engines": result.total,
-                "candles": count, "reason": result.reason,
-                "reasons": [result.reason], "values": values,
-                "engine_votes": values.get("engine_votes", {}),
-                "entry": {"type": "next_candle", "expiry_candles": int(expiry_candles)},
-                "expiry_candles": int(expiry_candles),
-            }
-            if action in ("CALL", "PUT") or include_neutral:
-                rows.append(row)
-            else:
-                waiting += 1
+            result=analyze_hybrid(candles);ready+=1;values=result.values or {};action=result.action
+            rows.append({"symbol":asset,"asset":asset,"pair":asset,"period":period,"action":action,
+              "signal":result.direction,"direction":result.direction,"score":result.confidence,
+              "confidence":result.confidence,"agreement":result.agreement,"calls":result.calls,
+              "puts":result.puts,"bull":result.calls,"bear":result.puts,"neutral":result.neutral,
+              "ready":True,"enough":True,"ready_engines":result.ready,"total_engines":SENSOR_COUNT,
+              "candles":count,"reason":result.reason,"note":result.reason,"values":values,
+              "engine_votes":values.get("family_votes",{}),"entry":{"type":"next_candle","expiry_candles":1},
+              "expiry_candles":1,"entry_at":candles[-1]["timestamp"],"entry_close":candles[-1]["close"]})
+            # Evaluate prior signal only after a newer completed candle exists.
+            try:
+                path="data/ai_sensor_pending.json";os.makedirs("data",exist_ok=True)
+                try:
+                    with open(path,encoding="utf-8") as f:pending=json.load(f)
+                except Exception:pending={}
+                old=pending.get(asset)
+                if old and old.get("entry_at")!=candles[-1]["timestamp"] and old.get("evaluated_ts")!=candles[-1]["timestamp"]:
+                    _learn_outcome(asset,candles[-1],old)
+                    old["evaluated_ts"]=candles[-1]["timestamp"]
+                    pending[asset]=old
+                if action in ("CALL","PUT"):
+                    pending[asset]={"entry_at":candles[-1]["timestamp"],"entry_close":candles[-1]["close"],
+                                    "direction":action,"family_votes":values.get("family_votes",{})}
+                tmp=path+".tmp"
+                with open(tmp,"w",encoding="utf-8") as f:json.dump(pending,f)
+                os.replace(tmp,path)
+            except Exception:pass
         except Exception as exc:
-            errors.append(f"{asset}/{period}: {exc}")
-            waiting += 1
-            if include_neutral:
-                rows.append({
-                    "symbol": asset, "asset": asset, "period": period,
-                    "action": "NEUTRAL", "signal": "WAIT", "direction": "WAIT",
-                    "score": 0, "confidence": 0, "candles": 0,
-                    "ready": False, "reason": f"SCAN ERROR: {exc}",
-                    "values": {"engine_votes": {}},
-                })
+            waiting+=1;errors.append(f"{asset}/{period}: {exc}")
+            if include_neutral:rows.append({"symbol":asset,"asset":asset,"period":period,"action":"NEUTRAL",
+              "signal":"WAIT","direction":"WAIT","confidence":0,"candles":0,"enough":False,
+              "ready":False,"reason":f"SCAN ERROR: {exc}","values":{},"engine_votes":{}})
+    rows.sort(key=lambda r:(r.get("action") in ("CALL","PUT"),r.get("confidence",0),r.get("agreement",0)),reverse=True)
+    if top and int(top)>0:rows=rows[:int(top)]
+    calls=sum(r.get("action")=="CALL" for r in rows);puts=sum(r.get("action")=="PUT" for r in rows)
+    return {"engine":"100-SENSOR ADAPTIVE HYBRID","sensor_count":SENSOR_COUNT,"families":list(FAMILIES),
+            "periods":selected,"scanned":scanned,"ready":ready,"waiting":waiting,
+            "call_count":calls,"put_count":puts,"signal_count":calls+puts,"signals":rows,
+            "errors":errors[:20],"min_candles":MIN_CANDLES,
+            "message":"ADAPTIVE ANALYSIS ONLY — SCORE IS NOT A WIN PROBABILITY; NO GUARANTEED RETURNS"}
 
-    rows.sort(key=lambda r: (
-        1 if r.get("action") in ("CALL", "PUT") else 0,
-        r.get("confidence", 0), r.get("agreement", 0)
-    ), reverse=True)
-    if top and int(top) > 0:
-        rows = rows[:int(top)]
-    signals = [r for r in rows if r.get("action") in ("CALL", "PUT")]
-    return {
-        "engine": "16-FAMILY HYBRID", "periods": selected_periods,
-        "scanned": scanned, "ready": ready_count, "waiting": waiting,
-        "dead": 0, "gate": bool(gate), "gated_out": 0,
-        "signal_count": len(signals), "signals": rows,
-        "errors": errors[:20], "min_candles": MIN_CANDLES,
-        "message": "LIVE ANALYSIS — SIGNALS ARE NOT GUARANTEED",
-    }
+def analyze_16(candles,min_candles=MIN_CANDLES):
+    return analyze_100(candles,min_candles)
 
-
-if __name__ == "__main__":
-    import json
+if __name__=="__main__":
     import argparse
     from candle_store import CandleStore
-
-    parser = argparse.ArgumentParser(description="Quotex OTC M1 hybrid scanner")
-    parser.add_argument("--periods", default="60")
-    parser.add_argument("--top", type=int, default=200)
-    args = parser.parse_args()
-    period_list = [int(x.strip()) for x in args.periods.split(",") if x.strip()]
-    db = CandleStore()
-    try:
-        print(json.dumps(scan_all(db, periods=period_list, top=args.top), ensure_ascii=False, indent=2))
+    ap=argparse.ArgumentParser();ap.add_argument("--periods",default="60");ap.add_argument("--top",type=int,default=200)
+    a=ap.parse_args();db=CandleStore()
+    try:print(json.dumps(scan_all(db,[int(x) for x in a.periods.split(",")],top=a.top),ensure_ascii=False,indent=2))
     finally:
-        close = getattr(db, "close", None)
-        if callable(close):
-            close()
+        close=getattr(db,"close",None)
+        if callable(close):close()
