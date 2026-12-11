@@ -3,14 +3,11 @@
 
 """
 QUOTEX OTC — 100 SENSOR ADAPTIVE SCANNER
-Compatible with dashboard.py:
-scan_all(self.store, periods=[60], engine="adaptive",
-         top=300, include_neutral=True)
-
 Signal-only. No auto trading.
 """
 
 import math
+import time
 from collections import defaultdict
 
 SENSOR_COUNT = 100
@@ -40,21 +37,14 @@ def normalize_candles(rows):
                 h = number(row.get("high"))
                 l = number(row.get("low"))
                 c = number(row.get("close"))
-
-                timestamp = row.get(
-                    "timestamp",
-                    row.get("time", row.get("at"))
-                )
+                ts = row.get("timestamp", row.get("time", row.get("at")))
 
             elif isinstance(row, (list, tuple)) and len(row) >= 5:
-                # Dashboard chart format:
-                # [timestamp, open, close, high, low]
-                timestamp = row[0]
+                ts = row[0]
                 o = number(row[1])
                 c = number(row[2])
                 h = number(row[3])
                 l = number(row[4])
-
             else:
                 continue
 
@@ -65,17 +55,43 @@ def normalize_candles(rows):
             l = min(l, o, c)
 
             result.append({
-                "timestamp": timestamp,
+                "timestamp": ts,
                 "open": o,
                 "high": h,
                 "low": l,
                 "close": c,
             })
-
         except Exception:
             continue
 
+    result.sort(
+        key=lambda x: number(x["timestamp"], 0)
+    )
     return result
+
+
+def remove_forming_candle(candles, period=60):
+    """
+    Market feed may append the currently forming candle.
+    Exclude it when its timestamp identifies the current period.
+    """
+    if not candles:
+        return candles
+
+    last = candles[-1]
+    ts = number(last.get("timestamp"), 0)
+
+    if ts > 100000000000:
+        ts /= 1000
+
+    if ts > 0:
+        bucket = int(ts // period) * period
+        now_bucket = int(time.time() // period) * period
+
+        if bucket >= now_bucket:
+            return candles[:-1]
+
+    return candles
 
 
 def ema(values, period):
@@ -100,11 +116,9 @@ def rsi(values, period=14):
         for i in range(1, len(values))
     ]
 
-    gains = [max(x, 0) for x in changes]
-    losses = [max(-x, 0) for x in changes]
-
-    gain = sum(gains[-period:]) / period
-    loss = sum(losses[-period:]) / period
+    recent = changes[-period:]
+    gain = sum(max(x, 0) for x in recent) / period
+    loss = sum(max(-x, 0) for x in recent) / period
 
     if loss == 0:
         return 100.0 if gain else 50.0
@@ -118,8 +132,9 @@ def sensor_analysis(candles):
     previous = candles[-2]
 
     votes = defaultdict(list)
+    body = last["close"] - last["open"]
 
-    # 10 families × 10 parameter variations = 100 sensors.
+    # 10 families × 10 parameter variations = 100 tests.
 
     for p in range(3, 13):
         fast = ema(closes[-40:], p)
@@ -129,7 +144,8 @@ def sensor_analysis(candles):
         )
 
     for p in range(3, 13):
-        change = closes[-1] - closes[-min(len(closes), p + 1)]
+        old = closes[-min(len(closes), p + 1)]
+        change = closes[-1] - old
         votes["momentum"].append(
             1 if change > 0 else -1 if change < 0 else 0
         )
@@ -162,8 +178,6 @@ def sensor_analysis(candles):
             1 if last["close"] > high else
             -1 if last["close"] < low else 0
         )
-
-    body = last["close"] - last["open"]
 
     for p in range(3, 13):
         votes["candle"].append(
@@ -205,13 +219,36 @@ def sensor_analysis(candles):
 
     for p in range(3, 13):
         movement = last["close"] - previous["close"]
-
         votes["tick_pressure"].append(
-            1 if movement > 0 else
-            -1 if movement < 0 else 0
+            1 if movement > 0 else -1 if movement < 0 else 0
         )
 
     return votes
+
+
+def wait_result(symbol, count, reason):
+    return {
+        "asset": symbol,
+        "symbol": symbol,
+        "direction": "WAIT",
+        "action": "NEUTRAL",
+        "signal": "NEUTRAL",
+        "confidence": 0,
+        "agreement": 0,
+        "family_agreement": 0,
+        "candles": count,
+        "ready_engines": 0,
+        "total_engines": SENSOR_COUNT,
+        "ready_sensors": 0,
+        "entry_at": None,
+        "entry_close": None,
+        "status": "WAIT",
+        "preview": False,
+        "note": reason,
+        "reason": reason,
+        "engine_votes": {},
+        "family_votes": {},
+    }
 
 
 def analyze_100(candles, symbol="UNKNOWN", allow_preview=True):
@@ -219,40 +256,23 @@ def analyze_100(candles, symbol="UNKNOWN", allow_preview=True):
     count = len(data)
 
     if count < 8:
-        return {
-            "asset": symbol,
-            "symbol": symbol,
-            "direction": "WAIT",
-            "action": "NEUTRAL",
-            "signal": "NEUTRAL",
-            "confidence": 0,
-            "agreement": 0,
-            "candles": count,
-            "ready_engines": 0,
-            "total_engines": SENSOR_COUNT,
-            "ready_sensors": False,
-            "status": "WAIT",
-            "note": f"WAIT — {count}/8 CANDLES",
-            "reason": f"WAIT — {count}/8 CANDLES",
-            "engine_votes": {},
-            "family_votes": {},
-        }
+        return wait_result(
+            symbol, count, f"WAIT — NEED 8 CLOSED CANDLES ({count}/8)"
+        )
 
     votes = sensor_analysis(data)
-
     family_votes = {}
-    all_votes = []
+    family_directions = []
 
     for family in FAMILIES:
         values = votes[family]
-
         up = sum(x == 1 for x in values)
         down = sum(x == -1 for x in values)
+        active = up + down
 
         direction = (
             "UP" if up > down else
-            "DOWN" if down > up else
-            "WAIT"
+            "DOWN" if down > up else "WAIT"
         )
 
         family_votes[family] = {
@@ -260,65 +280,67 @@ def analyze_100(candles, symbol="UNKNOWN", allow_preview=True):
             "up": up,
             "down": down,
             "total": len(values),
+            "active": active,
         }
 
-        all_votes.extend(values)
+        if direction != "WAIT" and active:
+            family_directions.append(direction)
 
-    up = sum(x == 1 for x in all_votes)
-    down = sum(x == -1 for x in all_votes)
-    active = up + down
+    active_families = len(family_directions)
 
-    if not active or up == down:
-        direction = "WAIT"
-        agreement = 0
-        confidence = 0
-    else:
-        direction = "UP" if up > down else "DOWN"
-        agreement = round(max(up, down) * 100 / active)
-        confidence = round(50 + abs(up - down) * 50 / active)
-
-    active_families = [
-        x for x in family_votes.values()
-        if x["direction"] != "WAIT"
-    ]
-
-    family_agreement = 0
-
-    if active_families and direction != "WAIT":
-        family_agreement = round(
-            sum(x["direction"] == direction for x in active_families)
-            * 100 / len(active_families)
+    if not active_families:
+        return wait_result(
+            symbol, count, "WAIT — NO CLEAR FAMILY AGREEMENT"
         )
 
-    if (
-        direction == "WAIT"
-        or agreement < 60
-        or family_agreement < 50
-        or len(active_families) < 4
-    ):
-        direction = "WAIT"
+    up_families = family_directions.count("UP")
+    down_families = family_directions.count("DOWN")
 
-    action = (
-        "CALL" if direction == "UP" else
-        "PUT" if direction == "DOWN" else
-        "NEUTRAL"
+    direction = "UP" if up_families > down_families else (
+        "DOWN" if down_families > up_families else "WAIT"
     )
+
+    if direction == "WAIT":
+        return wait_result(
+            symbol, count, "WAIT — MIXED FAMILY VOTES"
+        )
+
+    agreement = round(
+        max(up_families, down_families) * 100 / active_families
+    )
+
+    # Sensor agreement within each family is shown separately.
+    matching = [
+        family_votes[f]["up" if direction == "UP" else "down"]
+        for f in FAMILIES
+    ]
+    active_sensor_votes = sum(
+        family_votes[f]["active"] for f in FAMILIES
+    )
+    matching_sensor_votes = sum(matching)
+
+    sensor_agreement = round(
+        matching_sensor_votes * 100 / active_sensor_votes
+    ) if active_sensor_votes else 0
+
+    confidence = round(
+        (agreement * 0.7) + (sensor_agreement * 0.3)
+    )
+
+    if active_families < 4 or agreement < 60:
+        return wait_result(
+            symbol, count, "WAIT — WEAK OR MIXED SETUP"
+        )
 
     preview = count < 30
 
-    status = (
-        "PREVIEW" if preview and direction != "WAIT" else
-        "CONFIRMED" if not preview and direction != "WAIT" else
-        "WAIT"
-    )
+    if preview and not allow_preview:
+        return wait_result(
+            symbol, count, "WAIT — NEED 30 CLOSED CANDLES"
+        )
 
-    note = (
-        f"{status} — {count} M1 CANDLES"
-        if direction != "WAIT"
-        else f"WAIT — WEAK OR MIXED SETUP ({count} CANDLES)"
-    )
-
-    timestamp = data[-1].get("timestamp")
+    status = "PREVIEW" if preview else "CONFIRMED"
+    action = "CALL" if direction == "UP" else "PUT"
 
     return {
         "asset": symbol,
@@ -326,19 +348,22 @@ def analyze_100(candles, symbol="UNKNOWN", allow_preview=True):
         "direction": direction,
         "action": action,
         "signal": action,
-        "confidence": confidence if direction != "WAIT" else 0,
-        "agreement": agreement if direction != "WAIT" else 0,
-        "family_agreement": family_agreement,
+        "confidence": confidence,
+        "agreement": agreement,
+        "family_agreement": agreement,
+        "sensor_agreement": sensor_agreement,
         "candles": count,
-        "ready_engines": len(active_families),
+        "ready_engines": active_families,
         "total_engines": SENSOR_COUNT,
-        "ready_sensors": count >= 30,
-        "entry_at": timestamp,
+        "ready_sensors": sum(
+            family_votes[f]["active"] for f in FAMILIES
+        ),
+        "entry_at": data[-1]["timestamp"],
         "entry_close": data[-1]["close"],
         "status": status,
         "preview": preview,
-        "note": note,
-        "reason": note,
+        "note": f"{status} — {count} CLOSED M1 CANDLES",
+        "reason": f"{status} — {count} CLOSED M1 CANDLES",
         "engine_votes": family_votes,
         "family_votes": family_votes,
     }
@@ -357,7 +382,7 @@ def get_assets(store):
         if callable(method):
             result = method()
             if result:
-                return list(result)
+                return sorted(set(str(x) for x in result if x))
     except Exception:
         pass
 
@@ -365,7 +390,7 @@ def get_assets(store):
         try:
             value = getattr(store, name, None)
             if value:
-                return list(value)
+                return sorted(set(str(x) for x in value if x))
         except Exception:
             pass
 
@@ -378,25 +403,15 @@ def get_store_candles(store, symbol, period=60, limit=100):
     if not callable(method):
         return []
 
-    attempts = [
-        lambda: method(symbol, period, limit),
-        lambda: method(symbol, period=period, limit=limit),
-        lambda: method(symbol, limit=limit),
-        lambda: method(symbol, limit),
-        lambda: method(symbol),
-    ]
-
-    for attempt in attempts:
+    try:
+        return method(symbol, period=period, limit=limit) or []
+    except TypeError:
         try:
-            result = attempt()
-            if result is not None:
-                return result
-        except TypeError:
-            continue
+            return method(symbol, period, limit) or []
         except Exception:
-            continue
-
-    return []
+            return []
+    except Exception:
+        return []
 
 
 def scan_all(
@@ -409,40 +424,36 @@ def scan_all(
     include_neutral=True,
     **kwargs
 ):
-    """
-    Supports the dashboard call:
-    scan_all(self.store, periods=[60], engine="adaptive", ...)
-    """
-
-    if store is None and source is not None:
+    if store is None:
         store = source
 
     if assets is None:
         assets = get_assets(store)
-
-    # Optional direct candle mapping for tests or integrations.
-    candles_by_asset = kwargs.get("candles_by_asset") or {}
 
     period = 60
     if periods:
         try:
             period = int(periods[0])
         except Exception:
-            period = 60
+            pass
 
+    candle_map = kwargs.get("candles_by_asset") or {}
     rows = []
     errors = []
 
     for symbol in list(assets or [])[:max(1, int(top or 300))]:
         try:
-            candles = candles_by_asset.get(symbol)
+            candles = candle_map.get(symbol)
 
             if candles is None:
                 candles = get_store_candles(
-                    store, symbol, period=period, limit=100
+                    store, symbol, period, 150
                 )
 
-            result = analyze_100(candles or [], symbol=symbol)
+            candles = normalize_candles(candles)
+            candles = remove_forming_candle(candles, period)
+
+            result = analyze_100(candles, symbol)
 
             if include_neutral or result["direction"] != "WAIT":
                 rows.append(result)
@@ -451,18 +462,18 @@ def scan_all(
             errors.append(f"{symbol}: {exc}")
 
     signals = [
-        row for row in rows
-        if row["direction"] in ("UP", "DOWN")
+        x for x in rows
+        if x["direction"] in ("UP", "DOWN")
     ]
 
     return {
         "signals": signals,
         "results": rows,
         "scanned": len(rows),
-        "ready": sum(row["candles"] >= 30 for row in rows),
-        "waiting": sum(row["direction"] == "WAIT" for row in rows),
-        "call_count": sum(row["action"] == "CALL" for row in rows),
-        "put_count": sum(row["action"] == "PUT" for row in rows),
+        "ready": sum(x["candles"] >= 30 for x in rows),
+        "waiting": sum(x["direction"] == "WAIT" for x in rows),
+        "call_count": sum(x["action"] == "CALL" for x in rows),
+        "put_count": sum(x["action"] == "PUT" for x in rows),
         "signal_count": len(signals),
         "errors": errors,
     }
