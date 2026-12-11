@@ -1,5 +1,12 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
 """
-QUOTEX OTC — ADAPTIVE 100 SENSOR SCANNER
+QUOTEX OTC — 100 SENSOR ADAPTIVE SCANNER
+Compatible with dashboard.py:
+scan_all(self.store, periods=[60], engine="adaptive",
+         top=300, include_neutral=True)
+
 Signal-only. No auto trading.
 """
 
@@ -15,42 +22,63 @@ FAMILIES = [
 ]
 
 
-def _number(value, default=0.0):
+def number(value, default=0.0):
     try:
-        result = float(value)
-        return result if math.isfinite(result) else default
+        x = float(value)
+        return x if math.isfinite(x) else default
     except (TypeError, ValueError):
         return default
 
 
-def _price(candle, key, fallback=0.0):
-    if isinstance(candle, dict):
-        return _number(candle.get(key, fallback), fallback)
-    return fallback
-
-
-def _normalize(candles):
+def normalize_candles(rows):
     result = []
-    for candle in candles or []:
-        if not isinstance(candle, dict):
-            continue
 
-        close = _price(candle, "close")
-        if close <= 0:
-            continue
+    for row in rows or []:
+        try:
+            if isinstance(row, dict):
+                o = number(row.get("open"))
+                h = number(row.get("high"))
+                l = number(row.get("low"))
+                c = number(row.get("close"))
 
-        result.append({
-            "open": _price(candle, "open", close),
-            "high": _price(candle, "high", close),
-            "low": _price(candle, "low", close),
-            "close": close,
-            "volume": _price(candle, "volume", 0),
-        })
+                timestamp = row.get(
+                    "timestamp",
+                    row.get("time", row.get("at"))
+                )
+
+            elif isinstance(row, (list, tuple)) and len(row) >= 5:
+                # Dashboard chart format:
+                # [timestamp, open, close, high, low]
+                timestamp = row[0]
+                o = number(row[1])
+                c = number(row[2])
+                h = number(row[3])
+                l = number(row[4])
+
+            else:
+                continue
+
+            if c <= 0:
+                continue
+
+            h = max(h, o, c)
+            l = min(l, o, c)
+
+            result.append({
+                "timestamp": timestamp,
+                "open": o,
+                "high": h,
+                "low": l,
+                "close": c,
+            })
+
+        except Exception:
+            continue
 
     return result
 
 
-def _ema(values, period):
+def ema(values, period):
     if not values:
         return 0.0
 
@@ -63,131 +91,136 @@ def _ema(values, period):
     return result
 
 
-def _rsi(values, period=14):
+def rsi(values, period=14):
     if len(values) <= period:
         return 50.0
 
-    gains = []
-    losses = []
+    changes = [
+        values[i] - values[i - 1]
+        for i in range(1, len(values))
+    ]
 
-    for i in range(1, len(values)):
-        change = values[i] - values[i - 1]
-        gains.append(max(change, 0))
-        losses.append(max(-change, 0))
+    gains = [max(x, 0) for x in changes]
+    losses = [max(-x, 0) for x in changes]
 
-    avg_gain = sum(gains[-period:]) / period
-    avg_loss = sum(losses[-period:]) / period
+    gain = sum(gains[-period:]) / period
+    loss = sum(losses[-period:]) / period
 
-    if avg_loss == 0:
-        return 100.0 if avg_gain else 50.0
+    if loss == 0:
+        return 100.0 if gain else 50.0
 
-    rs = avg_gain / avg_loss
-    return 100 - (100 / (1 + rs))
+    return 100 - (100 / (1 + gain / loss))
 
 
-def _sensor_votes(candles):
-    closes = [c["close"] for c in candles]
+def sensor_analysis(candles):
+    closes = [x["close"] for x in candles]
     last = candles[-1]
     previous = candles[-2]
 
     votes = defaultdict(list)
 
     # 10 families × 10 parameter variations = 100 sensors.
-    for period in range(3, 13):
-        fast = _ema(closes[-max(period * 3, 10):], period)
-        slow = _ema(closes[-max(period * 5, 15):], period + 5)
 
+    for p in range(3, 13):
+        fast = ema(closes[-40:], p)
+        slow = ema(closes[-40:], p + 5)
         votes["trend"].append(
             1 if fast > slow else -1 if fast < slow else 0
         )
 
-    for period in range(3, 13):
-        momentum = closes[-1] - closes[-min(len(closes), period + 1)]
+    for p in range(3, 13):
+        change = closes[-1] - closes[-min(len(closes), p + 1)]
         votes["momentum"].append(
-            1 if momentum > 0 else -1 if momentum < 0 else 0
+            1 if change > 0 else -1 if change < 0 else 0
         )
 
-    for period in range(5, 15):
-        value = _rsi(closes, period)
+    for p in range(5, 15):
+        value = rsi(closes, p)
         votes["rsi"].append(
-            1 if 50 < value < 72 else
-            -1 if 28 < value < 50 else 0
+            1 if 50 < value < 70 else
+            -1 if 30 < value < 50 else 0
         )
 
-    for period in range(3, 13):
-        fast = _ema(closes[-40:], period)
-        slow = _ema(closes[-40:], period + 8)
+    for p in range(3, 13):
+        fast = ema(closes[-40:], p)
+        slow = ema(closes[-40:], p + 8)
         votes["macd"].append(
             1 if fast > slow else -1 if fast < slow else 0
         )
 
-    for period in range(5, 15):
-        window = candles[-period-1:-1]
+    for p in range(5, 15):
+        window = candles[-p-1:-1]
+
         if not window:
             votes["breakout"].append(0)
             continue
 
-        highest = max(c["high"] for c in window)
-        lowest = min(c["low"] for c in window)
+        high = max(x["high"] for x in window)
+        low = min(x["low"] for x in window)
 
         votes["breakout"].append(
-            1 if last["close"] > highest else
-            -1 if last["close"] < lowest else 0
+            1 if last["close"] > high else
+            -1 if last["close"] < low else 0
         )
 
-    for period in range(3, 13):
-        body = last["close"] - last["open"]
+    body = last["close"] - last["open"]
+
+    for p in range(3, 13):
         votes["candle"].append(
             1 if body > 0 else -1 if body < 0 else 0
         )
 
-    for period in range(3, 13):
-        recent = candles[-period:]
-        high = max(c["high"] for c in recent)
-        low = min(c["low"] for c in recent)
-        midpoint = (high + low) / 2
+    for p in range(3, 13):
+        window = candles[-p:]
+        high = max(x["high"] for x in window)
+        low = min(x["low"] for x in window)
+        middle = (high + low) / 2
 
         votes["structure"].append(
-            1 if last["close"] > midpoint else
-            -1 if last["close"] < midpoint else 0
+            1 if last["close"] > middle else
+            -1 if last["close"] < middle else 0
         )
 
-    for period in range(3, 13):
-        recent = candles[-period:]
-        ranges = [max(c["high"] - c["low"], 0) for c in recent]
-        average = sum(ranges) / len(ranges) if ranges else 0
-        current = max(last["high"] - last["low"], 0)
+    for p in range(3, 13):
+        window = candles[-p:]
+        avg_range = sum(
+            x["high"] - x["low"] for x in window
+        ) / len(window)
+
+        current_range = last["high"] - last["low"]
 
         votes["volatility"].append(
-            1 if current > average * 1.2 and
-            last["close"] > last["open"] else
-            -1 if current > average * 1.2 and
-            last["close"] < last["open"] else 0
+            1 if current_range > avg_range * 1.2 and body > 0 else
+            -1 if current_range > avg_range * 1.2 and body < 0
+            else 0
         )
 
-    for period in range(3, 13):
-        average = sum(closes[-period:]) / period
+    for p in range(3, 13):
+        average = sum(closes[-p:]) / p
+
         votes["mean_reversion"].append(
             -1 if last["close"] > average * 1.003 else
             1 if last["close"] < average * 0.997 else 0
         )
 
-    for period in range(3, 13):
+    for p in range(3, 13):
         movement = last["close"] - previous["close"]
+
         votes["tick_pressure"].append(
-            1 if movement > 0 else -1 if movement < 0 else 0
+            1 if movement > 0 else
+            -1 if movement < 0 else 0
         )
 
     return votes
 
 
 def analyze_100(candles, symbol="UNKNOWN", allow_preview=True):
-    data = _normalize(candles)
-
+    data = normalize_candles(candles)
     count = len(data)
 
     if count < 8:
         return {
+            "asset": symbol,
             "symbol": symbol,
             "direction": "WAIT",
             "action": "NEUTRAL",
@@ -195,77 +228,73 @@ def analyze_100(candles, symbol="UNKNOWN", allow_preview=True):
             "confidence": 0,
             "agreement": 0,
             "candles": count,
+            "ready_engines": 0,
+            "total_engines": SENSOR_COUNT,
             "ready_sensors": False,
             "status": "WAIT",
             "note": f"WAIT — {count}/8 CANDLES",
+            "reason": f"WAIT — {count}/8 CANDLES",
+            "engine_votes": {},
             "family_votes": {},
         }
 
-    votes = _sensor_votes(data)
+    votes = sensor_analysis(data)
 
     family_votes = {}
     all_votes = []
 
     for family in FAMILIES:
-        values = votes.get(family, [])
-        positive = sum(v == 1 for v in values)
-        negative = sum(v == -1 for v in values)
+        values = votes[family]
 
-        direction = 1 if positive > negative else (
-            -1 if negative > positive else 0
+        up = sum(x == 1 for x in values)
+        down = sum(x == -1 for x in values)
+
+        direction = (
+            "UP" if up > down else
+            "DOWN" if down > up else
+            "WAIT"
         )
 
         family_votes[family] = {
-            "direction": "UP" if direction == 1 else (
-                "DOWN" if direction == -1 else "NEUTRAL"
-            ),
-            "up": positive,
-            "down": negative,
+            "direction": direction,
+            "up": up,
+            "down": down,
             "total": len(values),
         }
 
         all_votes.extend(values)
 
-    up = sum(v == 1 for v in all_votes)
-    down = sum(v == -1 for v in all_votes)
+    up = sum(x == 1 for x in all_votes)
+    down = sum(x == -1 for x in all_votes)
     active = up + down
 
-    if not active:
+    if not active or up == down:
         direction = "WAIT"
         agreement = 0
         confidence = 0
     else:
-        direction = "UP" if up > down else (
-            "DOWN" if down > up else "WAIT"
-        )
+        direction = "UP" if up > down else "DOWN"
+        agreement = round(max(up, down) * 100 / active)
+        confidence = round(50 + abs(up - down) * 50 / active)
 
-        agreement = round(
-            100 * max(up, down) / active
-        ) if direction != "WAIT" else 0
-
-        confidence = round(
-            50 + abs(up - down) / max(active, 1) * 50
-        ) if direction != "WAIT" else 0
-
-    preview = count < 30
-
-    family_active = [
-        item for item in family_votes.values()
-        if item["direction"] != "NEUTRAL"
+    active_families = [
+        x for x in family_votes.values()
+        if x["direction"] != "WAIT"
     ]
 
-    family_agreement = (
-        sum(item["direction"] == direction for item in family_active)
-        / len(family_active) * 100
-        if family_active and direction != "WAIT" else 0
-    )
+    family_agreement = 0
 
-    # Avoid displaying weak or contradictory directions.
+    if active_families and direction != "WAIT":
+        family_agreement = round(
+            sum(x["direction"] == direction for x in active_families)
+            * 100 / len(active_families)
+        )
+
     if (
         direction == "WAIT"
         or agreement < 60
         or family_agreement < 50
-        or len(family_active) < 4
+        or len(active_families) < 4
     ):
         direction = "WAIT"
 
@@ -275,71 +304,148 @@ def analyze_100(candles, symbol="UNKNOWN", allow_preview=True):
         "NEUTRAL"
     )
 
+    preview = count < 30
+
     status = (
         "PREVIEW" if preview and direction != "WAIT" else
         "CONFIRMED" if not preview and direction != "WAIT" else
         "WAIT"
     )
 
+    note = (
+        f"{status} — {count} M1 CANDLES"
+        if direction != "WAIT"
+        else f"WAIT — WEAK OR MIXED SETUP ({count} CANDLES)"
+    )
+
+    timestamp = data[-1].get("timestamp")
+
     return {
+        "asset": symbol,
         "symbol": symbol,
         "direction": direction,
-        "signal": action,
         "action": action,
+        "signal": action,
         "confidence": confidence if direction != "WAIT" else 0,
         "agreement": agreement if direction != "WAIT" else 0,
-        "family_agreement": round(family_agreement),
-        "family_votes": family_votes,
+        "family_agreement": family_agreement,
         "candles": count,
+        "ready_engines": len(active_families),
+        "total_engines": SENSOR_COUNT,
         "ready_sensors": count >= 30,
+        "entry_at": timestamp,
+        "entry_close": data[-1]["close"],
         "status": status,
         "preview": preview,
-        "sensor_count": SENSOR_COUNT,
-        "note": (
-            f"{status} — {count} CANDLES"
-            if direction != "WAIT"
-            else f"WAIT — WEAK OR MIXED SETUP ({count} CANDLES)"
-        ),
+        "note": note,
+        "reason": note,
+        "engine_votes": family_votes,
+        "family_votes": family_votes,
     }
 
 
 def analyze_hybrid(candles, symbol="UNKNOWN", **kwargs):
-    return analyze_100(
-        candles,
-        symbol=symbol,
-        allow_preview=kwargs.get("allow_preview", True),
-    )
+    return analyze_100(candles, symbol, **kwargs)
 
 
-def scan_all(feed=None, assets=None, store=None, **kwargs):
+def get_assets(store):
+    if store is None:
+        return []
+
+    try:
+        method = getattr(store, "get_assets", None)
+        if callable(method):
+            result = method()
+            if result:
+                return list(result)
+    except Exception:
+        pass
+
+    for name in ("assets", "symbols", "pairs"):
+        try:
+            value = getattr(store, name, None)
+            if value:
+                return list(value)
+        except Exception:
+            pass
+
+    return []
+
+
+def get_store_candles(store, symbol, period=60, limit=100):
+    method = getattr(store, "get_candles", None)
+
+    if not callable(method):
+        return []
+
+    attempts = [
+        lambda: method(symbol, period, limit),
+        lambda: method(symbol, period=period, limit=limit),
+        lambda: method(symbol, limit=limit),
+        lambda: method(symbol, limit),
+        lambda: method(symbol),
+    ]
+
+    for attempt in attempts:
+        try:
+            result = attempt()
+            if result is not None:
+                return result
+        except TypeError:
+            continue
+        except Exception:
+            continue
+
+    return []
+
+
+def scan_all(
+    source=None,
+    assets=None,
+    store=None,
+    periods=None,
+    engine="adaptive",
+    top=300,
+    include_neutral=True,
+    **kwargs
+):
     """
-    Compatibility scanner.
-    Supply candles_by_asset={symbol: candles} or a feed/store
-    exposing get_candles(symbol, limit).
+    Supports the dashboard call:
+    scan_all(self.store, periods=[60], engine="adaptive", ...)
     """
-    candles_by_asset = kwargs.get("candles_by_asset") or {}
+
+    if store is None and source is not None:
+        store = source
+
     if assets is None:
-        assets = list(candles_by_asset.keys())
+        assets = get_assets(store)
+
+    # Optional direct candle mapping for tests or integrations.
+    candles_by_asset = kwargs.get("candles_by_asset") or {}
+
+    period = 60
+    if periods:
+        try:
+            period = int(periods[0])
+        except Exception:
+            period = 60
 
     rows = []
     errors = []
 
-    for symbol in assets or []:
+    for symbol in list(assets or [])[:max(1, int(top or 300))]:
         try:
             candles = candles_by_asset.get(symbol)
 
-            if candles is None and feed is not None:
-                candles = feed.get_candles(symbol, limit=100)
+            if candles is None:
+                candles = get_store_candles(
+                    store, symbol, period=period, limit=100
+                )
 
-            if candles is None and store is not None:
-                candles = store.get_candles(symbol, limit=100)
+            result = analyze_100(candles or [], symbol=symbol)
 
-            result = analyze_100(
-                candles or [],
-                symbol=symbol,
-                allow_preview=True,
-            )
-            rows.append(result)
+            if include_neutral or result["direction"] != "WAIT":
+                rows.append(result)
 
         except Exception as exc:
             errors.append(f"{symbol}: {exc}")
@@ -363,4 +469,4 @@ def scan_all(feed=None, assets=None, store=None, **kwargs):
 
 
 def analyze_16(candles, symbol="UNKNOWN", **kwargs):
-    return analyze_100(candles, symbol=symbol, **kwargs)
+    return analyze_100(candles, symbol, **kwargs)
