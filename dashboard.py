@@ -2,9 +2,10 @@
 # -*- coding: utf-8 -*-
 
 """
-QUOTEX 100 AI ULTRA — Instant Scan Dashboard
-Live OTC M1 analysis only.
-No auto trading. No guaranteed profit.
+QUOTEX 100 AI ULTRA
+M1 OTC live signal dashboard.
+Compatible with the supplied 100-sensor scan.py.
+Signal-only. No auto trading.
 """
 
 import os
@@ -19,34 +20,32 @@ from urllib.parse import urlparse, parse_qs
 
 from candle_store import CandleStore, MultiFeed
 from scan import scan_all, SENSOR_COUNT, FAMILIES
-from telegram_bot import telegram_ready, send_signal, send_test
+
+try:
+    from telegram_bot import telegram_ready, send_signal, send_test
+except Exception:
+    def telegram_ready():
+        return False
+
+    def send_signal(row):
+        return False
+
+    def send_test():
+        return False
 
 
 HOST = "0.0.0.0"
 PORT = int(os.environ.get("PORT", "10000"))
 PERIOD = 60
 SCAN_INTERVAL = 5
-FEED_RETRY = 30
+FEED_RETRY = 15
 
 
-def percent(value):
+def safe_number(value, default=0):
     try:
-        n = float(value or 0)
-        if n <= 1:
-            n *= 100
-        return round(max(0, min(100, n)), 1)
+        return float(value)
     except (TypeError, ValueError):
-        return 0
-
-
-def store_number(store, name):
-    try:
-        value = getattr(store, name, 0)
-        if callable(value):
-            value = value()
-        return value or 0
-    except Exception:
-        return 0
+        return default
 
 
 class Bot:
@@ -63,30 +62,30 @@ class Bot:
         self.busy = False
         self.error = ""
 
-        self.report = {}
         self.latest = {}
         self.history = deque(maxlen=150)
 
         self.last_scan = 0
         self.scan_count = 0
+        self.last_report = {}
 
         self.lock = threading.RLock()
-        self.feed_lock = threading.Lock()
         self.scan_lock = threading.Lock()
+        self.feed_lock = threading.Lock()
 
         self.request_scan = threading.Event()
         self.sent_alerts = set()
 
     # ---------------- FEED ----------------
 
-    def connect(self):
+    def connect_feed(self):
         if not self.feed_lock.acquire(blocking=False):
             return
 
         candidate = None
 
         try:
-            print("CONNECTING TO MARKET QX...", flush=True)
+            print("MARKET FEED CONNECTING...", flush=True)
 
             candidate = MultiFeed(
                 assets=None,
@@ -99,16 +98,20 @@ class Bot:
             status = candidate.status() or {}
             assets = list(candidate.assets or [])
 
-            if not status.get("connected") or not assets:
+            if not assets:
+                raise RuntimeError("No OTC assets discovered")
+
+            if not status.get("connected"):
                 raise RuntimeError(
-                    "Market feed not ready: " + str(status)
+                    "Feed not connected: " + str(status)
                 )
 
             with self.lock:
                 old = self.feed
                 self.feed = candidate
-                self.assets = assets
+                self.assets = sorted(set(assets))
                 self.error = ""
+
                 candidate = None
 
             if old:
@@ -117,7 +120,15 @@ class Bot:
                 except Exception:
                     pass
 
-            print("MARKET CONNECTED:", len(assets), flush=True)
+            print(
+                "FEED CONNECTED:",
+                len(self.assets),
+                "OTC PAIRS",
+                flush=True,
+            )
+
+            # Run the first scan after connecting.
+            self.request_scan.set()
 
         except Exception:
             self.error = traceback.format_exc()
@@ -135,27 +146,30 @@ class Bot:
     def feed_loop(self):
         while True:
             with self.lock:
-                feed = self.feed
+                current = self.feed
 
-            if feed is None:
-                self.connect()
+            if current is None:
+                self.connect_feed()
+
             else:
                 try:
-                    status = feed.status() or {}
+                    status = current.status() or {}
 
                     if not status.get("connected"):
+                        print("FEED DISCONNECTED", flush=True)
+
                         with self.lock:
-                            if self.feed is feed:
+                            if self.feed is current:
                                 self.feed = None
                                 self.assets = []
 
                         try:
-                            feed.close()
+                            current.close()
                         except Exception:
                             pass
 
-                except Exception as exc:
-                    self.error = "FEED STATUS: " + repr(exc)
+                except Exception:
+                    self.error = traceback.format_exc()
 
             time.sleep(FEED_RETRY)
 
@@ -168,8 +182,19 @@ class Bot:
         self.busy = True
 
         try:
+            with self.lock:
+                scan_assets = list(self.assets)
+
+            if not scan_assets:
+                scan_assets = self.store.get_assets() or []
+
+            if not scan_assets:
+                self.error = "WAITING FOR OTC PAIRS"
+                return False
+
             report = scan_all(
                 self.store,
+                assets=scan_assets,
                 periods=[PERIOD],
                 engine="adaptive",
                 top=300,
@@ -177,12 +202,9 @@ class Bot:
             )
 
             if not isinstance(report, dict):
-                raise RuntimeError("Invalid scanner response")
+                raise RuntimeError("Scanner returned invalid report")
 
-            rows = report.get("results")
-
-            if not isinstance(rows, list):
-                rows = report.get("signals", [])
+            rows = report.get("results", [])
 
             if not isinstance(rows, list):
                 rows = []
@@ -190,7 +212,7 @@ class Bot:
             now = time.time()
 
             with self.lock:
-                self.report = report
+                self.last_report = report
                 self.last_scan = now
                 self.scan_count += 1
 
@@ -214,46 +236,53 @@ class Bot:
                     if direction not in ("UP", "DOWN"):
                         direction = "WAIT"
 
-                    preview = bool(row.get("preview"))
-
                     status = str(
-                        row.get("status")
-                        or (
-                            "PREVIEW" if preview
-                            else "CONFIRMED" if direction != "WAIT"
-                            else "WAIT"
-                        )
+                        row.get("status", "WAIT")
                     ).upper()
 
-                    action = (
-                        "CALL" if direction == "UP"
-                        else "PUT" if direction == "DOWN"
-                        else "NEUTRAL"
-                    )
+                    if status not in (
+                        "PREVIEW", "CONFIRMED", "WAIT"
+                    ):
+                        status = "WAIT"
+
+                    preview = status == "PREVIEW"
 
                     item = {
                         "pair": pair,
                         "asset": pair,
                         "direction": direction,
-                        "signal": action,
-                        "action": action,
 
-                        "confidence": percent(
-                            row.get("confidence")
+                        "action": (
+                            "CALL" if direction == "UP"
+                            else "PUT" if direction == "DOWN"
+                            else "NEUTRAL"
                         ),
 
-                        "agreement": percent(
-                            row.get("agreement")
+                        "signal": (
+                            "CALL" if direction == "UP"
+                            else "PUT" if direction == "DOWN"
+                            else "NEUTRAL"
+                        ),
+
+                        "confidence": row.get("confidence", 0),
+                        "agreement": row.get("agreement", 0),
+                        "family_agreement": row.get(
+                            "family_agreement", 0
+                        ),
+                        "sensor_agreement": row.get(
+                            "sensor_agreement", 0
                         ),
 
                         "ready_sensors": row.get(
-                            "ready_sensors",
-                            row.get("ready_engines", 0)
+                            "ready_sensors", 0
                         ),
 
                         "total_sensors": row.get(
-                            "total_sensors",
-                            row.get("total_engines", SENSOR_COUNT)
+                            "total_engines", SENSOR_COUNT
+                        ),
+
+                        "ready_engines": row.get(
+                            "ready_engines", 0
                         ),
 
                         "candles": row.get("candles", 0),
@@ -263,10 +292,8 @@ class Bot:
                         "entry_at": row.get("entry_at"),
                         "entry_close": row.get("entry_close"),
 
-                        "note": str(
-                            row.get("note")
-                            or row.get("reason")
-                            or ""
+                        "note": row.get(
+                            "note", row.get("reason", "")
                         ),
 
                         "family_votes": row.get(
@@ -281,27 +308,29 @@ class Bot:
                     self.latest[pair] = item
 
                     if direction in ("UP", "DOWN"):
-                        new_key = (
+                        signal_key = (
                             pair,
                             str(item["entry_at"]),
                             direction,
                         )
 
-                        old_key = (
-                            pair,
-                            str(previous.get("entry_at")),
-                            previous.get("direction"),
-                        ) if previous else None
+                        old_key = None
 
-                        if new_key != old_key:
+                        if previous:
+                            old_key = (
+                                pair,
+                                str(previous.get("entry_at")),
+                                previous.get("direction"),
+                            )
+
+                        if signal_key != old_key:
                             self.history.appendleft(dict(item))
 
                         if (
                             status == "CONFIRMED"
-                            and not preview
-                            and new_key not in self.sent_alerts
+                            and signal_key not in self.sent_alerts
                         ):
-                            self.sent_alerts.add(new_key)
+                            self.sent_alerts.add(signal_key)
 
                             try:
                                 send_signal(row)
@@ -317,21 +346,15 @@ class Bot:
                         list(self.sent_alerts)[-2500:]
                     )
 
-                if report.get("error"):
-                    self.error = str(report["error"])
-                elif report.get("errors"):
-                    self.error = "\n".join(
-                        map(str, report["errors"][:4])
-                    )
-                elif report.get("scanned"):
-                    self.error = ""
+                self.error = ""
 
             print(
-                "SCAN:",
-                "SCANNED", report.get("scanned", 0),
-                "READY", report.get("ready", 0),
-                "UP", report.get("call_count", 0),
-                "DOWN", report.get("put_count", 0),
+                "SCAN COMPLETE",
+                "scanned=", report.get("scanned", 0),
+                "ready=", report.get("ready", 0),
+                "waiting=", report.get("waiting", 0),
+                "up=", report.get("call_count", 0),
+                "down=", report.get("put_count", 0),
                 flush=True,
             )
 
@@ -347,10 +370,6 @@ class Bot:
             self.scan_lock.release()
 
     def trigger_scan(self):
-        """
-        Start an immediate scan in a separate thread.
-        Never run two scanner jobs simultaneously.
-        """
         if self.scan_lock.locked():
             self.request_scan.set()
             return False
@@ -358,7 +377,7 @@ class Bot:
         threading.Thread(
             target=self.scan_once,
             daemon=True,
-            name="instant-signal-scan",
+            name="instant-scan",
         ).start()
 
         return True
@@ -371,29 +390,40 @@ class Bot:
             if self.running:
                 self.scan_once()
 
+    # ---------------- CANDLE DATA ----------------
+
+    def get_candles(self, pair, limit=100):
+        try:
+            return self.store.get_candles(
+                pair,
+                PERIOD,
+                limit,
+            ) or []
+        except Exception:
+            return []
+
     # ---------------- STATE ----------------
 
     def state(self, selected="ALL"):
         with self.lock:
-            feed = self.feed
             assets = list(self.assets)
-            report = dict(self.report)
-            latest = [
-                dict(x) for x in self.latest.values()
-            ]
+            latest = [dict(x) for x in self.latest.values()]
             history = list(self.history)
 
             running = self.running
             busy = self.busy
             error = self.error
+
+            report = dict(self.last_report)
             scan_count = self.scan_count
             last_scan = self.last_scan
+            feed = self.feed
 
-        status = {}
+        feed_status = {}
 
         if feed:
             try:
-                status = feed.status() or {}
+                feed_status = feed.status() or {}
             except Exception:
                 pass
 
@@ -412,8 +442,8 @@ class Bot:
         signals.sort(
             key=lambda x: (
                 x["status"] == "CONFIRMED",
-                x["confidence"],
-                x["agreement"],
+                safe_number(x["confidence"]),
+                safe_number(x["agreement"]),
             ),
             reverse=True,
         )
@@ -429,33 +459,29 @@ class Bot:
         ]
 
         if confirmed:
-            message = (
-                str(len(confirmed))
-                + " confirmed setup(s) available"
-            )
+            message = "CONFIRMED SETUP AVAILABLE"
         elif previews:
-            message = (
-                str(len(previews))
-                + " preliminary preview(s)"
-            )
+            message = "PREVIEW ONLY — WAIT FOR MORE CANDLES"
         elif busy:
-            message = "ANALYZING AVAILABLE M1 CANDLES..."
-        elif not report.get("scanned"):
-            message = "WAIT — COLLECTING MARKET CANDLES"
+            message = "ANALYZING MARKET..."
+        elif not assets:
+            message = "WAITING FOR OTC MARKET CONNECTION"
         else:
             message = "WAIT — NO STRONG SETUP"
 
         try:
-            tg_ready = bool(telegram_ready())
+            tg = bool(telegram_ready())
         except Exception:
-            tg_ready = False
+            tg = False
+
+        connected = bool(feed_status.get("connected"))
 
         return {
             "running": running,
             "busy": busy,
 
             "connection": (
-                "CONNECTED" if status.get("connected")
+                "CONNECTED" if connected
                 else "ERROR" if error
                 else "STARTING"
             ),
@@ -468,12 +494,12 @@ class Bot:
             "pairs": assets,
             "pair_count": len(assets),
 
-            "candles": store_number(self.store, "total"),
-
-            "ticks": (
-                status.get("ticks")
-                or store_number(self.store, "tick_total")
+            "candles": (
+                report.get("candles")
+                or getattr(self.store, "total", 0)
             ),
+
+            "ticks": feed_status.get("ticks", 0),
 
             "scanned": report.get("scanned", 0),
             "ready": report.get("ready", 0),
@@ -495,103 +521,81 @@ class Bot:
             "message": message,
             "scan_count": scan_count,
             "last_scan": last_scan,
-            "telegram_ready": tg_ready,
+
+            "telegram_ready": tg,
             "error": error[-1800:],
         }
-
-    def candles(self, pair, limit=100):
-        with self.lock:
-            feed = self.feed
-
-        if feed:
-            try:
-                return feed.get_candles(pair, PERIOD, limit)
-            except Exception:
-                pass
-
-        return self.store.get_candles(pair, PERIOD, limit)
 
 
 bot = Bot()
 
 
-# ---------------- DASHBOARD HTML ----------------
+# ---------------- HTML ----------------
 
-HTML = r"""<!doctype html>
+HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
+<meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#070b16">
+<meta name="theme-color" content="#080d19">
 <title>QUOTEX 100 AI ULTRA</title>
 
 <style>
-:root{
---bg:#070b16;
---panel:#101b2d;
---line:#263a56;
---muted:#91a6c1;
---cyan:#43dcf5;
---green:#19e6a3;
---red:#ff557f;
---gold:#ffd078
-}
 *{box-sizing:border-box}
 body{
 margin:0;padding:14px;
-background:radial-gradient(ellipse at 50% -15%,#1a3a56,#070b16 60%);
-color:#f4f8ff;
-font-family:system-ui,Arial,sans-serif
+background:radial-gradient(ellipse at top,#193b56,#080d19 60%);
+color:#f5f8ff;
+font-family:Arial,system-ui,sans-serif
 }
-main{max-width:1000px;margin:auto}
-header{text-align:center;padding:20px 5px}
-.brand{font-size:10px;letter-spacing:4px;color:var(--cyan);font-weight:900}
-h1{font-size:clamp(30px,8vw,46px);margin:8px 0}
-.sub{font-size:10px;letter-spacing:2px;color:var(--muted)}
-.pill{display:inline-flex;gap:8px;align-items:center;border:1px solid var(--line);border-radius:30px;padding:9px 14px;margin-top:12px;font-size:11px}
-.dot{width:8px;height:8px;border-radius:50%;background:var(--gold)}
-.dot.on{background:var(--green);box-shadow:0 0 12px var(--green)}
+main{max-width:950px;margin:auto}
+header{text-align:center;padding:22px 5px}
+.brand{font-size:10px;letter-spacing:4px;color:#43dcf5;font-weight:bold}
+h1{font-size:clamp(30px,8vw,45px);margin:10px 0}
+.sub{font-size:10px;letter-spacing:2px;color:#91a6c1}
+.pill{display:inline-flex;gap:8px;align-items:center;border:1px solid #30435d;border-radius:30px;padding:9px 14px;margin-top:12px;font-size:11px}
+.dot{width:8px;height:8px;border-radius:50%;background:#ffd078}
+.dot.on{background:#19e6a3;box-shadow:0 0 12px #19e6a3}
+.panel{background:#111e31;border:1px solid #2a3e5b;border-radius:17px;padding:15px;margin-bottom:12px}
+.heading{font-size:11px;letter-spacing:1.5px;font-weight:bold;margin-bottom:13px;color:#c7d6e9}
 .grid{display:grid;grid-template-columns:1fr;gap:12px}
-.panel{background:linear-gradient(145deg,#14233aee,#0c1729f5);border:1px solid var(--line);border-radius:18px;padding:15px;margin-bottom:12px}
-.heading{font-size:11px;font-weight:900;letter-spacing:1.4px;color:#c0d0e5;margin-bottom:13px}
 .controls{display:grid;grid-template-columns:1fr 1fr;gap:9px}
-select,button{width:100%;min-height:48px;border-radius:12px;border:1px solid #355171;background:#152942;color:white;padding:11px;font-size:13px}
+select,button{width:100%;min-height:48px;border-radius:12px;padding:11px;background:#162a43;color:white;border:1px solid #3b5575;font-size:13px}
 select{grid-column:1/-1}
-button{border:0;background:linear-gradient(105deg,#087fa7,#4b55d6);font-weight:900}
-button.alt{background:#1b2c45;border:1px solid #3b5574}
-button:disabled{opacity:.5}
-.signal{min-height:235px;border:1px solid #40516b;border-radius:18px;background:#111d30;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:15px}
-.signal.up{border-color:var(--green);background:radial-gradient(circle at 50% 15%,#145c49,#102a30 76%)}
-.signal.down{border-color:var(--red);background:radial-gradient(circle at 50% 15%,#68243e,#2b182d 76%)}
+button{border:0;background:linear-gradient(100deg,#0786a7,#5155d8);font-weight:900}
+button.alt{background:#1c304a;border:1px solid #3b5575}
+button:disabled{opacity:.6}
+.metrics{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:12px}
+.metric{padding:12px;background:#0b1729;border:1px solid #253b57;border-radius:12px}
+.metric span{display:block;font-size:9px;color:#91a6c1;letter-spacing:1px}
+.metric b{display:block;font-size:21px;margin-top:4px}
+.signal{min-height:225px;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;border:1px solid #40516b;border-radius:17px;background:#0c1729;padding:15px}
+.signal.up{border-color:#19e6a3;background:radial-gradient(circle at top,#145a49,#10202d)}
+.signal.down{border-color:#ff557f;background:radial-gradient(circle at top,#63263d,#25172a)}
 .signal.preview{border-style:dashed}
-.eyebrow{font-size:10px;letter-spacing:3px;color:#d4deed}
-.direction{font-size:clamp(68px,19vw,108px);font-weight:1000;line-height:1;margin:7px 0}
+.eyebrow{font-size:10px;letter-spacing:3px}
+.direction{font-size:clamp(70px,18vw,105px);font-weight:1000;line-height:1;margin:10px}
 .up .direction{color:#8dffd4}
 .down .direction{color:#ffadc4}
-.callput{font-size:17px;letter-spacing:4px;font-weight:900}
-.pairname{font-size:13px;margin-top:12px}
-.note{font-size:10px;color:#c4d0e0;margin-top:8px;line-height:1.5}
-.metrics{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:11px}
-.metric{padding:12px;background:#0a1526;border:1px solid #223650;border-radius:12px}
-.metric span{display:block;color:var(--muted);font-size:9px;letter-spacing:1px}
-.metric b{display:block;font-size:21px;margin-top:4px}
-.scoreline{display:flex;align-items:center;gap:13px;margin-top:12px}
-.ring{width:72px;height:72px;border-radius:50%;display:grid;place-items:center;background:conic-gradient(var(--cyan) calc(var(--score)*1%),#293a50 0);position:relative;flex:none}
-.ring:before{content:"";position:absolute;inset:6px;background:#111d30;border-radius:50%}
-.ring b{position:relative;font-size:16px}
-.muted{font-size:10px;line-height:1.6;color:var(--muted)}
-.chartbox{height:205px;position:relative}
+.callput{font-size:17px;letter-spacing:3px;font-weight:bold}
+.pairname{font-size:13px;margin-top:10px}
+.note{font-size:10px;color:#c5d2e1;margin-top:8px}
+.scoreline{display:flex;align-items:center;gap:15px;margin-top:13px}
+.ring{width:70px;height:70px;display:grid;place-items:center;border-radius:50%;background:conic-gradient(#43dcf5 calc(var(--score)*1%),#263a52 0);position:relative;flex:none}
+.ring:before{content:"";position:absolute;inset:6px;background:#111e31;border-radius:50%}
+.ring b{position:relative}
+.muted{font-size:10px;line-height:1.6;color:#91a6c1}
+.chartbox{height:190px}
 canvas{width:100%;height:100%;display:block}
-.chartempty{position:absolute;inset:0;display:grid;place-items:center;color:var(--muted);font-size:11px}
 .tablewrap{overflow-x:auto}
-table{width:100%;border-collapse:collapse;min-width:390px;font-size:11px}
-td,th{text-align:left;padding:10px 7px;border-bottom:1px solid #22344d}
-th{color:var(--muted);font-size:9px;letter-spacing:1px}
-.uptext{color:var(--green)}
-.downtext{color:var(--red)}
-.previewtext{color:var(--gold)}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:130px;overflow:auto;font-size:10px;color:#ffb6c4;background:#0a1220;padding:10px;border-radius:10px}
-footer{text-align:center;color:#70849f;font-size:9px;padding:18px}
+table{width:100%;min-width:370px;border-collapse:collapse;font-size:11px}
+td,th{text-align:left;padding:10px 6px;border-bottom:1px solid #263a52}
+th{font-size:9px;color:#91a6c1}
+.uptext{color:#19e6a3}
+.downtext{color:#ff557f}
+.previewtext{color:#ffd078}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:140px;overflow:auto;background:#091321;padding:10px;border-radius:10px;color:#ffb6c4;font-size:10px}
+footer{text-align:center;color:#7186a1;font-size:9px;padding:15px}
 @media(min-width:720px){
 body{padding:22px}
 .grid.two{grid-template-columns:1fr 1fr}
@@ -606,7 +610,7 @@ body{padding:22px}
 <header>
 <div class="brand">QX QUANT • ADAPTIVE INTELLIGENCE</div>
 <h1>100 AI ULTRA</h1>
-<div class="sub">100 SENSOR HYBRID · LIVE OTC · M1</div>
+<div class="sub">LIVE OTC • M1 • SIGNAL ONLY</div>
 <div class="pill">
 <i class="dot" id="dot"></i>
 <span id="connection">CONNECTING</span>
@@ -621,13 +625,12 @@ body{padding:22px}
 <select id="pair">
 <option value="ALL">ALL OTC PAIRS</option>
 </select>
-<button id="generate">⚡ GENERATE SIGNAL</button>
+<button id="generate">⚡ START / GENERATE</button>
 <button class="alt" id="toggle">PAUSE SCAN</button>
 </div>
-<p class="muted" id="message">Connecting to market...</p>
-
+<p class="muted" id="message">Connecting to OTC feed...</p>
 <div class="metrics">
-<div class="metric"><span>OTC ASSETS</span><b id="pairs">0</b></div>
+<div class="metric"><span>OTC PAIRS</span><b id="pairs">0</b></div>
 <div class="metric"><span>SCANNED</span><b id="scanned">0</b></div>
 <div class="metric"><span>READY</span><b id="ready">0</b></div>
 <div class="metric"><span>SCAN CYCLES</span><b id="cycles">0</b></div>
@@ -637,33 +640,31 @@ body{padding:22px}
 <section class="panel">
 <div class="heading">02 / LIVE SIGNAL</div>
 <div class="signal" id="signal">
-<div class="eyebrow" id="signalstatus">CURRENT MARKET DECISION</div>
+<div class="eyebrow" id="signalstatus">MARKET DECISION</div>
 <div class="direction" id="direction">WAIT</div>
 <div class="callput" id="callput">NO SETUP</div>
-<div class="pairname" id="signalpair">Choose an OTC pair</div>
-<div class="note" id="signalnote">Waiting for candle analysis</div>
+<div class="pairname" id="signalpair">Waiting for OTC data</div>
+<div class="note" id="signalnote">Press START to analyze</div>
 </div>
-
 <div class="scoreline">
 <div class="ring" id="ring" style="--score:0">
 <b id="score">--</b>
 </div>
 <div>
 <b>CONSENSUS SCORE</b>
-<div class="muted">Analysis score, not win probability.</div>
-<div class="muted" id="agreement">Sensor agreement: --</div>
+<div class="muted">Not a win probability.</div>
+<div class="muted" id="agreement">Family agreement: --</div>
 </div>
 </div>
 </section>
 </div>
 
 <section class="panel">
-<div class="heading">03 / M1 CANDLE CHART — <span id="chartpair">NO PAIR</span></div>
+<div class="heading">03 / M1 CANDLE CHART — <span id="chartpair">SELECT PAIR</span></div>
 <div class="chartbox">
 <canvas id="chart"></canvas>
-<div class="chartempty" id="chartempty">Select a pair to load candles</div>
 </div>
-<p class="muted">Chart is contextual only. Signals use stored candle data.</p>
+<p class="muted">Chart shows stored OHLC candle data.</p>
 </section>
 
 <section class="panel">
@@ -674,19 +675,15 @@ body{padding:22px}
 <div class="metric"><span>UP SETUPS</span><b class="uptext" id="up">0</b></div>
 <div class="metric"><span>DOWN SETUPS</span><b class="downtext" id="down">0</b></div>
 </div>
-<p class="muted" id="families">100 parameterized sensors</p>
+<p class="muted" id="families"></p>
 </section>
 
 <section class="panel">
 <div class="heading">05 / SIGNAL LIST</div>
 <div class="tablewrap">
 <table>
-<thead><tr>
-<th>ASSET</th><th>DIRECTION</th><th>STATUS</th><th>SCORE</th><th>AGREEMENT</th>
-</tr></thead>
-<tbody id="signals">
-<tr><td colspan="5">Waiting for scanner...</td></tr>
-</tbody>
+<thead><tr><th>ASSET</th><th>DIRECTION</th><th>STATUS</th><th>SCORE</th><th>AGREEMENT</th></tr></thead>
+<tbody id="signals"></tbody>
 </table>
 </div>
 </section>
@@ -695,12 +692,8 @@ body{padding:22px}
 <div class="heading">06 / SIGNAL HISTORY</div>
 <div class="tablewrap">
 <table>
-<thead><tr>
-<th>TIME</th><th>ASSET</th><th>DIRECTION</th><th>STATUS</th><th>SCORE</th>
-</tr></thead>
-<tbody id="history">
-<tr><td colspan="5">No signals yet</td></tr>
-</tbody>
+<thead><tr><th>TIME</th><th>ASSET</th><th>DIRECTION</th><th>STATUS</th><th>SCORE</th></tr></thead>
+<tbody id="history"></tbody>
 </table>
 </div>
 </section>
@@ -708,28 +701,29 @@ body{padding:22px}
 <section class="panel">
 <div class="heading">07 / SYSTEM DIAGNOSTICS</div>
 <div class="muted" id="telegram">Telegram: checking...</div>
-<pre id="error">No errors reported.</pre>
+<pre id="error">No errors.</pre>
 <p class="muted">
-Signal-only. No automatic trading. No guaranteed accuracy or profit.
-100 sensors are parameterized technical tests, not 100 independent AI models.
-PREVIEW signals are preliminary and should not be treated as confirmed.
+Signal-only. No auto trading. No guaranteed profit.
+100 parameterized sensor tests are not 100 independent AI models.
+PREVIEW is preliminary; CONFIRMED means the candle-count threshold is met,
+not that a trade is guaranteed to win.
 </p>
 </section>
 
-<footer>QX QUANT · ANALYSIS ONLY · NO AUTO TRADING</footer>
+<footer>QX QUANT · M1 OTC · ANALYSIS ONLY</footer>
 </main>
 
 <script>
 const $ = id => document.getElementById(id);
 
+let currentPairs = "";
+let lastChartPair = "";
+let requestBusy = false;
 let running = true;
-let pairKey = "";
-let lastChart = "";
-let loading = false;
 
-async function post(url) {
-    const response = await fetch(url, {
-        method: "POST",
+async function api(path, method="GET") {
+    const response = await fetch(path, {
+        method,
         cache: "no-store"
     });
 
@@ -742,284 +736,199 @@ async function post(url) {
     return data;
 }
 
-function waitSignal(message) {
+function setWait(message) {
     $("signal").className = "signal";
-    $("signalstatus").textContent = "CURRENT MARKET DECISION";
+    $("signalstatus").textContent = "MARKET DECISION";
     $("direction").textContent = "WAIT";
     $("callput").textContent = "NO STRONG SETUP";
-    $("signalpair").textContent = message || "No strong setup";
+    $("signalpair").textContent = message || "No setup";
     $("signalnote").textContent = "No forced prediction";
     $("score").textContent = "--";
     $("ring").style.setProperty("--score", 0);
-    $("agreement").textContent = "Sensor agreement: --";
+    $("agreement").textContent = "Family agreement: --";
 }
 
-function emptyTable(id, message, columns) {
+function emptyRow(id, message, count) {
     const body = $(id);
     body.replaceChildren();
 
     const row = body.insertRow();
     const cell = row.insertCell();
 
-    cell.colSpan = columns;
+    cell.colSpan = count;
     cell.textContent = message;
 }
 
-async function generate() {
-    const button = $("generate");
+function updateTable(id, rows, history=false) {
+    const body = $(id);
+    body.replaceChildren();
 
-    if (loading) return;
-
-    loading = true;
-    button.disabled = true;
-    button.textContent = "ANALYZING...";
-
-    $("message").textContent =
-        "Instant scan requested — analyzing available M1 candles.";
-
-    try {
-        const result = await post("/api/generate");
-
-        if (result.started) {
-            $("signalstatus").textContent = "SCANNING MARKET";
-            $("direction").textContent = "...";
-            $("callput").textContent = "PLEASE WAIT";
-            $("signalnote").textContent = "Reading available M1 data";
-        }
-
-        await load();
-
-        // Refresh quickly while the scanner completes.
-        for (let i = 0; i < 8; i++) {
-            await new Promise(resolve => setTimeout(resolve, 400));
-            await load();
-
-            if (!latestBusy()) break;
-        }
-
-    } catch (error) {
-        $("message").textContent = String(error);
-    } finally {
-        loading = false;
-        button.disabled = false;
-        button.textContent = "⚡ GENERATE SIGNAL";
-    }
-}
-
-function latestBusy() {
-    return window.lastDashboardState &&
-        window.lastDashboardState.busy;
-}
-
-async function toggleRun() {
-    try {
-        await post(
-            running ? "/api/stop" : "/api/start"
+    if (!rows.length) {
+        emptyRow(
+            id,
+            history ? "No signal history" : "No strong setup — WAIT",
+            5
         );
-        await load();
-    } catch (error) {
-        $("error").textContent = String(error);
+        return;
     }
+
+    rows.slice(0, 50).forEach(item => {
+        const row = body.insertRow();
+
+        const values = history ? [
+            item.time
+                ? new Date(item.time * 1000).toLocaleTimeString()
+                : "--",
+            item.pair,
+            item.direction,
+            item.status,
+            (item.confidence ?? 0) + "%"
+        ] : [
+            item.pair,
+            item.direction,
+            item.status,
+            (item.confidence ?? 0) + "%",
+            (item.agreement ?? 0) + "%"
+        ];
+
+        values.forEach((value, index) => {
+            const cell = row.insertCell();
+            cell.textContent = value ?? "--";
+
+            if (
+                (history && index === 2) ||
+                (!history && index === 1)
+            ) {
+                cell.className =
+                    item.direction === "UP"
+                        ? "uptext"
+                        : "downtext";
+            }
+
+            if (item.status === "PREVIEW" && (
+                (history && index === 3) ||
+                (!history && index === 2)
+            )) {
+                cell.className = "previewtext";
+            }
+        });
+    });
 }
 
-function render(d) {
-    window.lastDashboardState = d;
+function renderSignal(item) {
+    if (!item) {
+        setWait("No directional signal");
+        return;
+    }
 
-    const connected = d.connection === "CONNECTED";
+    const up = item.direction === "UP";
+    const preview = item.status === "PREVIEW";
+
+    $("signal").className =
+        "signal " +
+        (up ? "up" : "down") +
+        (preview ? " preview" : "");
+
+    $("signalstatus").textContent = item.status;
+    $("direction").textContent = item.direction;
+    $("callput").textContent = up ? "CALL / UP" : "PUT / DOWN";
+    $("signalpair").textContent = item.pair;
+    $("signalnote").textContent = item.note || "";
+
+    const score = Math.round(Number(item.confidence || 0));
+
+    $("score").textContent = score + "%";
+    $("ring").style.setProperty("--score", score);
+
+    $("agreement").textContent =
+        "Family agreement: " +
+        (item.agreement ?? 0) +
+        "% · active families: " +
+        (item.ready_engines ?? 0);
+}
+
+function updatePairs(pairs) {
+    const key = pairs.join("|");
+
+    if (key === currentPairs) return;
+
+    const select = $("pair");
+    const old = select.value;
+
+    select.replaceChildren(
+        new Option("ALL OTC PAIRS", "ALL")
+    );
+
+    pairs.forEach(pair => {
+        select.add(new Option(pair, pair));
+    });
+
+    if ([...select.options].some(x => x.value === old)) {
+        select.value = old;
+    }
+
+    currentPairs = key;
+}
+
+function render(data) {
+    running = !!data.running;
 
     $("connection").textContent =
-        (d.connection || "UNKNOWN") + " · M1";
+        data.connection + " · M1";
 
     $("dot").className =
-        "dot" + (connected ? " on" : "");
-
-    running = !!d.running;
+        "dot" +
+        (data.connection === "CONNECTED" ? " on" : "");
 
     $("toggle").textContent =
         running ? "PAUSE SCAN" : "RESUME SCAN";
 
+    $("message").textContent = data.message || "Waiting";
+
     const values = {
-        pairs: d.pair_count,
-        candles: d.candles,
-        ticks: d.ticks,
-        scanned: d.scanned,
-        ready: d.ready,
-        up: d.call_count,
-        down: d.put_count,
-        cycles: d.scan_count
+        pairs: data.pair_count,
+        scanned: data.scanned,
+        ready: data.ready,
+        cycles: data.scan_count,
+        candles: data.candles,
+        ticks: data.ticks,
+        up: data.call_count,
+        down: data.put_count
     };
 
     Object.entries(values).forEach(([key, value]) => {
         $(key).textContent = value ?? 0;
     });
 
-    $("message").textContent = d.message || "Waiting";
+    $("families").textContent =
+        data.sensor_count +
+        " sensor tests · " +
+        (data.families || []).length +
+        " families";
 
     $("telegram").textContent =
         "Telegram: " +
-        (d.telegram_ready ? "CONFIGURED" : "NOT CONFIGURED");
+        (data.telegram_ready ? "CONFIGURED" : "NOT CONFIGURED");
 
     $("error").textContent =
-        d.error || "No errors reported.";
+        data.error || "No errors reported.";
 
-    $("families").textContent =
-        (d.sensor_count || 100) +
-        " parameterized sensors · " +
-        (d.families || []).length +
-        " analysis families";
+    updatePairs(data.pairs || []);
 
-    const pairs = d.pairs || [];
-    const key = pairs.join("|");
+    const signals = data.signals || [];
 
-    if (key !== pairKey) {
-        const select = $("pair");
-        const old = select.value;
+    renderSignal(signals[0] || null);
 
-        select.replaceChildren(
-            new Option("ALL OTC PAIRS", "ALL")
-        );
-
-        pairs.forEach(pair => {
-            select.add(new Option(pair, pair));
-        });
-
-        if ([...select.options].some(x => x.value === old)) {
-            select.value = old;
-        }
-
-        pairKey = key;
-    }
-
-    const rows = d.signals || [];
-    const best = rows[0];
-
-    if (best) {
-        const isUp = best.direction === "UP";
-        const isPreview = best.status === "PREVIEW";
-        const score = Math.round(best.confidence || 0);
-
-        $("signal").className =
-            "signal " +
-            (isUp ? "up" : "down") +
-            (isPreview ? " preview" : "");
-
-        $("signalstatus").textContent =
-            best.status || "SIGNAL";
-
-        $("direction").textContent =
-            best.direction;
-
-        $("callput").textContent =
-            isUp ? "CALL / UP" : "PUT / DOWN";
-
-        $("signalpair").textContent =
-            best.pair;
-
-        $("signalnote").textContent =
-            (best.note || "") +
-            (isPreview ? " · PRELIMINARY" : "");
-
-        $("score").textContent = score + "%";
-
-        $("ring").style.setProperty("--score", score);
-
-        $("agreement").textContent =
-            "Agreement: " +
-            (best.agreement ?? 0) +
-            "% · active sensors: " +
-            (best.ready_sensors ?? "--");
-    } else {
-        waitSignal(d.message);
-    }
-
-    const body = $("signals");
-    body.replaceChildren();
-
-    if (!rows.length) {
-        emptyTable(
-            "signals",
-            "No directional setup — WAIT",
-            5
-        );
-    } else {
-        rows.forEach(item => {
-            const row = body.insertRow();
-
-            const values = [
-                item.pair,
-                item.direction,
-                item.status || "WAIT",
-                (item.confidence ?? 0) + "%",
-                (item.agreement ?? 0) + "%"
-            ];
-
-            values.forEach((value, index) => {
-                const cell = row.insertCell();
-                cell.textContent = value;
-
-                if (index === 1) {
-                    cell.className =
-                        item.direction === "UP"
-                            ? "uptext"
-                            : "downtext";
-                }
-
-                if (index === 2 && item.status === "PREVIEW") {
-                    cell.className = "previewtext";
-                }
-            });
-        });
-    }
-
-    const history = $("history");
-    history.replaceChildren();
-
-    const historyRows = d.history || [];
-
-    if (!historyRows.length) {
-        emptyTable("history", "No signals yet", 5);
-    } else {
-        historyRows.slice(0, 30).forEach(item => {
-            const row = history.insertRow();
-
-            const timeText = item.time
-                ? new Date(item.time * 1000).toLocaleTimeString()
-                : "--";
-
-            const values = [
-                timeText,
-                item.pair,
-                item.direction,
-                item.status || "--",
-                (item.confidence ?? 0) + "%"
-            ];
-
-            values.forEach((value, index) => {
-                const cell = row.insertCell();
-                cell.textContent = value;
-
-                if (index === 2) {
-                    cell.className =
-                        item.direction === "UP"
-                            ? "uptext"
-                            : "downtext";
-                }
-
-                if (index === 3 && item.status === "PREVIEW") {
-                    cell.className = "previewtext";
-                }
-            });
-        });
-    }
+    updateTable("signals", signals);
+    updateTable("history", data.history || [], true);
 
     const selected = $("pair").value;
-    const chartPair =
-        selected === "ALL"
-            ? (best ? best.pair : "")
-            : selected;
+    const chartPair = selected === "ALL"
+        ? (signals[0] ? signals[0].pair : "")
+        : selected;
 
-    if (chartPair && chartPair !== lastChart) {
-        lastChart = chartPair;
+    if (chartPair && chartPair !== lastChartPair) {
+        lastChartPair = chartPair;
         loadChart(chartPair);
     }
 }
@@ -1028,19 +937,58 @@ async function load() {
     try {
         const pair = $("pair").value;
 
-        const response = await fetch(
-            "/api/state?pair=" + encodeURIComponent(pair),
-            {cache: "no-store"}
+        const data = await api(
+            "/api/state?pair=" + encodeURIComponent(pair)
         );
 
-        if (!response.ok) {
-            throw Error("API HTTP " + response.status);
-        }
-
-        render(await response.json());
+        render(data);
 
     } catch (error) {
-        $("connection").textContent = "CONNECTION ERROR";
+        $("connection").textContent = "API ERROR";
+        $("error").textContent = String(error);
+    }
+}
+
+async function generate() {
+    if (requestBusy) return;
+
+    requestBusy = true;
+    $("generate").disabled = true;
+    $("generate").textContent = "SCANNING...";
+
+    try {
+        const result = await api("/api/generate", "POST");
+
+        $("message").textContent =
+            result.message || "Scan requested";
+
+        await load();
+
+        // Refresh until the scan finishes.
+        for (let i = 0; i < 12; i++) {
+            await new Promise(resolve => setTimeout(resolve, 300));
+            await load();
+
+            if (!window.lastBusy) break;
+        }
+
+    } catch (error) {
+        $("error").textContent = String(error);
+    } finally {
+        requestBusy = false;
+        $("generate").disabled = false;
+        $("generate").textContent = "⚡ START / GENERATE";
+    }
+}
+
+async function toggleRun() {
+    try {
+        await api(
+            running ? "/api/stop" : "/api/start",
+            "POST"
+        );
+        await load();
+    } catch (error) {
         $("error").textContent = String(error);
     }
 }
@@ -1048,21 +996,16 @@ async function load() {
 async function loadChart(pair) {
     $("chartpair").textContent = pair || "NO PAIR";
 
-    if (!pair || pair === "ALL") {
-        return;
-    }
+    if (!pair) return;
 
     try {
-        const response = await fetch(
+        const data = await api(
             "/api/candles?pair=" +
             encodeURIComponent(pair) +
-            "&limit=70",
-            {cache: "no-store"}
+            "&limit=70"
         );
 
-        const data = await response.json();
         drawChart(data.candles || []);
-
     } catch (error) {
         drawChart([]);
     }
@@ -1075,7 +1018,6 @@ function drawChart(rows) {
     const rect = canvas.getBoundingClientRect();
     const width = Math.max(280, rect.width);
     const height = Math.max(150, rect.height);
-
     const ratio = window.devicePixelRatio || 1;
 
     canvas.width = width * ratio;
@@ -1089,43 +1031,38 @@ function drawChart(rows) {
         .slice(-65);
 
     if (!data.length) {
-        $("chartempty").style.display = "grid";
+        context.fillStyle = "#91a6c1";
+        context.font = "12px Arial";
+        context.fillText("Waiting for candles...", 12, 30);
         return;
     }
 
-    $("chartempty").style.display = "none";
-
-    const high = Math.max(...data.map(x => +x[3]));
-    const low = Math.min(...data.map(x => +x[4]));
+    const high = Math.max(...data.map(x => Number(x[3])));
+    const low = Math.min(...data.map(x => Number(x[4])));
     const span = high - low || 1;
 
     const top = 12;
-    const bottom = height - 20;
-    const left = 8;
-    const right = width - 8;
-
-    context.strokeStyle = "#20334c";
+    const bottom = height - 15;
+    const step = (width - 16) / data.length;
 
     for (let i = 0; i < 4; i++) {
         const y = top + (bottom - top) * i / 3;
+        context.strokeStyle = "#20334c";
         context.beginPath();
-        context.moveTo(left, y);
-        context.lineTo(right, y);
+        context.moveTo(8, y);
+        context.lineTo(width - 8, y);
         context.stroke();
     }
 
-    const step = (right - left) / data.length;
-    const candleWidth = Math.max(2, step * 0.56);
-
     data.forEach((item, index) => {
-        const x = left + index * step + step / 2;
+        const x = 8 + index * step + step / 2;
 
         const y = value =>
-            bottom - (+value - low) / span * (bottom - top);
+            bottom - (Number(value) - low) / span * (bottom - top);
 
         const open = y(item[1]);
         const close = y(item[2]);
-        const up = +item[2] >= +item[1];
+        const up = Number(item[2]) >= Number(item[1]);
 
         context.strokeStyle = up ? "#19e6a3" : "#ff557f";
         context.fillStyle = context.strokeStyle;
@@ -1136,47 +1073,54 @@ function drawChart(rows) {
         context.stroke();
 
         context.fillRect(
-            x - candleWidth / 2,
+            x - Math.max(1, step * 0.27),
             Math.min(open, close),
-            candleWidth,
+            Math.max(2, step * 0.54),
             Math.max(2, Math.abs(close - open))
         );
     });
-
-    context.fillStyle = "#91a6c1";
-    context.font = "10px Arial";
-    context.fillText(high.toFixed(5), left, 10);
-    context.fillText(low.toFixed(5), left, height - 4);
 }
 
 $("generate").addEventListener("click", generate);
 $("toggle").addEventListener("click", toggleRun);
 
 $("pair").addEventListener("change", () => {
-    lastChart = "";
+    lastChartPair = "";
 
     const pair = $("pair").value;
 
-    load();
-
-    if (pair !== "ALL") {
-        lastChart = pair;
-        loadChart(pair);
+    if (pair === "ALL") {
+        setWait("All OTC pairs");
+        load();
     } else {
-        $("chartempty").style.display = "grid";
-        $("chartpair").textContent = "ALL PAIRS";
-        waitSignal("Choose an OTC pair");
+        load();
+        lastChartPair = pair;
+        loadChart(pair);
     }
 });
 
 window.addEventListener("resize", () => {
-    if ($("pair").value !== "ALL") {
-        loadChart($("pair").value);
-    }
+    const pair = $("pair").value;
+    if (pair !== "ALL") loadChart(pair);
 });
 
-load();
-setInterval(load, 1000);
+async function refresh() {
+    try {
+        const pair = $("pair").value;
+
+        const data = await api(
+            "/api/state?pair=" + encodeURIComponent(pair)
+        );
+
+        window.lastBusy = !!data.busy;
+        render(data);
+    } catch (error) {
+        $("error").textContent = String(error);
+    }
+}
+
+refresh();
+setInterval(refresh, 1000);
 </script>
 </body>
 </html>"""
@@ -1186,12 +1130,9 @@ setInterval(load, 1000);
 
 class Handler(BaseHTTPRequestHandler):
 
-    def send_data(
-        self,
-        data,
-        content_type="application/json; charset=utf-8",
-        status=200,
-    ):
+    def send_data(self, data, content_type="application/json; charset=utf-8",
+                  status=200):
+
         if isinstance(data, str):
             body = data.encode("utf-8")
         else:
@@ -1224,7 +1165,7 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/health":
             return self.send_data({
                 "ok": True,
-                "engine": "100-sensor-adaptive-hybrid",
+                "engine": "100-sensor-adaptive",
                 "timeframe": "M1",
             })
 
@@ -1242,10 +1183,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 limit = max(
                     10,
-                    min(
-                        200,
-                        int(query.get("limit", ["80"])[0]),
-                    ),
+                    min(200, int(query.get("limit", ["80"])[0]))
                 )
             except (ValueError, TypeError):
                 limit = 80
@@ -1253,12 +1191,10 @@ class Handler(BaseHTTPRequestHandler):
             if not pair or pair == "ALL":
                 return self.send_data({"candles": []})
 
-            candles = bot.candles(pair, limit)
-
             return self.send_data({
                 "pair": pair,
                 "period": PERIOD,
-                "candles": candles,
+                "candles": bot.get_candles(pair, limit),
             })
 
         self.send_error(404)
@@ -1277,7 +1213,7 @@ class Handler(BaseHTTPRequestHandler):
                 "message": (
                     "Instant scan started"
                     if started
-                    else "Scan already running"
+                    else "A scan is already running"
                 ),
             })
 
@@ -1293,31 +1229,26 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/telegram-test":
             try:
                 if not telegram_ready():
-                    return self.send_data(
-                        {
-                            "ok": False,
-                            "error": "Telegram not configured",
-                        },
-                        status=400,
-                    )
+                    return self.send_data({
+                        "ok": False,
+                        "error": "Telegram not configured",
+                    }, status=400)
 
                 return self.send_data({
-                    "ok": bool(send_test()),
+                    "ok": bool(send_test())
                 })
 
             except Exception as exc:
-                return self.send_data(
-                    {"ok": False, "error": str(exc)},
-                    status=500,
-                )
+                return self.send_data({
+                    "ok": False,
+                    "error": str(exc),
+                }, status=500)
 
         self.send_error(404)
 
     def log_message(self, fmt, *args):
         print("[HTTP]", fmt % args, flush=True)
 
-
-# ---------------- START ----------------
 
 def main():
     threading.Thread(
@@ -1329,7 +1260,7 @@ def main():
     threading.Thread(
         target=bot.scan_loop,
         daemon=True,
-        name="adaptive-scanner",
+        name="scanner-loop",
     ).start()
 
     server = ThreadingHTTPServer(
@@ -1338,14 +1269,13 @@ def main():
     )
 
     print(
-        "QUOTEX 100 AI ULTRA DASHBOARD STARTED:",
+        "QUOTEX 100 AI ULTRA RUNNING ON PORT",
         PORT,
         flush=True,
     )
 
     try:
         server.serve_forever()
-
     finally:
         if bot.feed:
             try:
