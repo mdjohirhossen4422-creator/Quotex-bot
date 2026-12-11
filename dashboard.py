@@ -2,9 +2,9 @@
 # -*- coding: utf-8 -*-
 
 """
-QUOTEX 100 AI ULTRA
-Live OTC M1 signal dashboard.
-Signal-only. No auto trading.
+QUOTEX 100 AI ULTRA — Instant Scan Dashboard
+Live OTC M1 analysis only.
+No auto trading. No guaranteed profit.
 """
 
 import os
@@ -64,8 +64,8 @@ class Bot:
         self.error = ""
 
         self.report = {}
-        self.history = deque(maxlen=150)
         self.latest = {}
+        self.history = deque(maxlen=150)
 
         self.last_scan = 0
         self.scan_count = 0
@@ -73,9 +73,11 @@ class Bot:
         self.lock = threading.RLock()
         self.feed_lock = threading.Lock()
         self.scan_lock = threading.Lock()
-        self.request_scan = threading.Event()
 
+        self.request_scan = threading.Event()
         self.sent_alerts = set()
+
+    # ---------------- FEED ----------------
 
     def connect(self):
         if not self.feed_lock.acquire(blocking=False):
@@ -157,9 +159,11 @@ class Bot:
 
             time.sleep(FEED_RETRY)
 
+    # ---------------- SCANNER ----------------
+
     def scan_once(self):
         if not self.scan_lock.acquire(blocking=False):
-            return
+            return False
 
         self.busy = True
 
@@ -175,7 +179,10 @@ class Bot:
             if not isinstance(report, dict):
                 raise RuntimeError("Invalid scanner response")
 
-            rows = report.get("results", [])
+            rows = report.get("results")
+
+            if not isinstance(rows, list):
+                rows = report.get("signals", [])
 
             if not isinstance(rows, list):
                 rows = []
@@ -207,6 +214,17 @@ class Bot:
                     if direction not in ("UP", "DOWN"):
                         direction = "WAIT"
 
+                    preview = bool(row.get("preview"))
+
+                    status = str(
+                        row.get("status")
+                        or (
+                            "PREVIEW" if preview
+                            else "CONFIRMED" if direction != "WAIT"
+                            else "WAIT"
+                        )
+                    ).upper()
+
                     action = (
                         "CALL" if direction == "UP"
                         else "PUT" if direction == "DOWN"
@@ -219,34 +237,47 @@ class Bot:
                         "direction": direction,
                         "signal": action,
                         "action": action,
+
                         "confidence": percent(
                             row.get("confidence")
                         ),
+
                         "agreement": percent(
                             row.get("agreement")
                         ),
+
                         "ready_sensors": row.get(
-                            "ready_engines", 0
+                            "ready_sensors",
+                            row.get("ready_engines", 0)
                         ),
+
                         "total_sensors": row.get(
-                            "total_engines", SENSOR_COUNT
+                            "total_sensors",
+                            row.get("total_engines", SENSOR_COUNT)
                         ),
+
                         "candles": row.get("candles", 0),
-                        "status": row.get("status", "WAIT"),
-                        "preview": bool(row.get("preview")),
+                        "status": status,
+                        "preview": preview,
+
                         "entry_at": row.get("entry_at"),
                         "entry_close": row.get("entry_close"),
+
                         "note": str(
-                            row.get("note") or row.get("reason") or ""
+                            row.get("note")
+                            or row.get("reason")
+                            or ""
                         ),
+
                         "family_votes": row.get(
-                            "engine_votes", {}
+                            "family_votes",
+                            row.get("engine_votes", {})
                         ),
+
                         "time": now,
                     }
 
                     previous = self.latest.get(pair)
-
                     self.latest[pair] = item
 
                     if direction in ("UP", "DOWN"):
@@ -266,7 +297,8 @@ class Bot:
                             self.history.appendleft(dict(item))
 
                         if (
-                            not item["preview"]
+                            status == "CONFIRMED"
+                            and not preview
                             and new_key not in self.sent_alerts
                         ):
                             self.sent_alerts.add(new_key)
@@ -303,13 +335,33 @@ class Bot:
                 flush=True,
             )
 
+            return True
+
         except Exception:
             self.error = traceback.format_exc()
             print("SCAN ERROR:", self.error, flush=True)
+            return False
 
         finally:
             self.busy = False
             self.scan_lock.release()
+
+    def trigger_scan(self):
+        """
+        Start an immediate scan in a separate thread.
+        Never run two scanner jobs simultaneously.
+        """
+        if self.scan_lock.locked():
+            self.request_scan.set()
+            return False
+
+        threading.Thread(
+            target=self.scan_once,
+            daemon=True,
+            name="instant-signal-scan",
+        ).start()
+
+        return True
 
     def scan_loop(self):
         while True:
@@ -319,12 +371,16 @@ class Bot:
             if self.running:
                 self.scan_once()
 
+    # ---------------- STATE ----------------
+
     def state(self, selected="ALL"):
         with self.lock:
             feed = self.feed
             assets = list(self.assets)
             report = dict(self.report)
-            latest = [dict(x) for x in self.latest.values()]
+            latest = [
+                dict(x) for x in self.latest.values()
+            ]
             history = list(self.history)
 
             running = self.running
@@ -380,7 +436,7 @@ class Bot:
         elif previews:
             message = (
                 str(len(previews))
-                + " preliminary preview(s) — verify carefully"
+                + " preliminary preview(s)"
             )
         elif busy:
             message = "ANALYZING AVAILABLE M1 CANDLES..."
@@ -397,32 +453,45 @@ class Bot:
         return {
             "running": running,
             "busy": busy,
+
             "connection": (
                 "CONNECTED" if status.get("connected")
                 else "ERROR" if error
                 else "STARTING"
             ),
+
             "timeframe": "M1",
             "engine": "100-SENSOR ADAPTIVE HYBRID",
             "sensor_count": SENSOR_COUNT,
             "families": list(FAMILIES),
+
             "pairs": assets,
             "pair_count": len(assets),
+
             "candles": store_number(self.store, "total"),
-            "ticks": store_number(self.store, "tick_total"),
+
+            "ticks": (
+                status.get("ticks")
+                or store_number(self.store, "tick_total")
+            ),
+
             "scanned": report.get("scanned", 0),
             "ready": report.get("ready", 0),
             "waiting": report.get("waiting", 0),
+
             "call_count": report.get("call_count", 0),
             "put_count": report.get("put_count", 0),
+
             "signals": signals,
             "confirmed": confirmed,
             "previews": previews,
             "all_signals": matching,
+
             "history": [
                 x for x in history
                 if selected == "ALL" or x["pair"] == selected
             ],
+
             "message": message,
             "scan_count": scan_count,
             "last_scan": last_scan,
@@ -445,6 +514,8 @@ class Bot:
 
 bot = Bot()
 
+
+# ---------------- DASHBOARD HTML ----------------
 
 HTML = r"""<!doctype html>
 <html lang="en">
@@ -565,7 +636,6 @@ body{padding:22px}
 
 <section class="panel">
 <div class="heading">02 / LIVE SIGNAL</div>
-
 <div class="signal" id="signal">
 <div class="eyebrow" id="signalstatus">CURRENT MARKET DECISION</div>
 <div class="direction" id="direction">WAIT</div>
@@ -655,7 +725,7 @@ const $ = id => document.getElementById(id);
 let running = true;
 let pairKey = "";
 let lastChart = "";
-let latestState = null;
+let loading = false;
 
 async function post(url) {
     const response = await fetch(url, {
@@ -698,30 +768,47 @@ function emptyTable(id, message, columns) {
 async function generate() {
     const button = $("generate");
 
+    if (loading) return;
+
+    loading = true;
     button.disabled = true;
     button.textContent = "ANALYZING...";
 
-    try {
-        await post("/api/generate");
+    $("message").textContent =
+        "Instant scan requested — analyzing available M1 candles.";
 
-        $("message").textContent =
-            "Immediate scan requested — analyzing available M1 candles.";
+    try {
+        const result = await post("/api/generate");
+
+        if (result.started) {
+            $("signalstatus").textContent = "SCANNING MARKET";
+            $("direction").textContent = "...";
+            $("callput").textContent = "PLEASE WAIT";
+            $("signalnote").textContent = "Reading available M1 data";
+        }
 
         await load();
 
-        setTimeout(load, 700);
-        setTimeout(load, 1600);
-        setTimeout(load, 3000);
+        // Refresh quickly while the scanner completes.
+        for (let i = 0; i < 8; i++) {
+            await new Promise(resolve => setTimeout(resolve, 400));
+            await load();
+
+            if (!latestBusy()) break;
+        }
 
     } catch (error) {
         $("message").textContent = String(error);
-
     } finally {
-        setTimeout(() => {
-            button.disabled = false;
-            button.textContent = "⚡ GENERATE SIGNAL";
-        }, 1500);
+        loading = false;
+        button.disabled = false;
+        button.textContent = "⚡ GENERATE SIGNAL";
     }
+}
+
+function latestBusy() {
+    return window.lastDashboardState &&
+        window.lastDashboardState.busy;
 }
 
 async function toggleRun() {
@@ -730,14 +817,13 @@ async function toggleRun() {
             running ? "/api/stop" : "/api/start"
         );
         await load();
-
     } catch (error) {
         $("error").textContent = String(error);
     }
 }
 
 function render(d) {
-    latestState = d;
+    window.lastDashboardState = d;
 
     const connected = d.connection === "CONNECTED";
 
@@ -840,7 +926,7 @@ function render(d) {
         $("agreement").textContent =
             "Agreement: " +
             (best.agreement ?? 0) +
-            "% · active families: " +
+            "% · active sensors: " +
             (best.ready_sensors ?? "--");
     } else {
         waitSignal(d.message);
@@ -1011,7 +1097,6 @@ function drawChart(rows) {
 
     const high = Math.max(...data.map(x => +x[3]));
     const low = Math.min(...data.map(x => +x[4]));
-
     const span = high - low || 1;
 
     const top = 12;
@@ -1091,11 +1176,13 @@ window.addEventListener("resize", () => {
 });
 
 load();
-setInterval(load, 2000);
+setInterval(load, 1000);
 </script>
 </body>
 </html>"""
 
+
+# ---------------- HTTP SERVER ----------------
 
 class Handler(BaseHTTPRequestHandler):
 
@@ -1103,7 +1190,7 @@ class Handler(BaseHTTPRequestHandler):
         self,
         data,
         content_type="application/json; charset=utf-8",
-        status=200
+        status=200,
     ):
         if isinstance(data, str):
             body = data.encode("utf-8")
@@ -1111,7 +1198,7 @@ class Handler(BaseHTTPRequestHandler):
             body = json.dumps(
                 data,
                 ensure_ascii=False,
-                default=str
+                default=str,
             ).encode("utf-8")
 
         self.send_response(status)
@@ -1119,7 +1206,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -1127,7 +1218,7 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path in ("/", "/index.html"):
             return self.send_data(
                 HTML,
-                "text/html; charset=utf-8"
+                "text/html; charset=utf-8",
             )
 
         if parsed.path == "/health":
@@ -1146,15 +1237,17 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/candles":
             query = parse_qs(parsed.query)
-
             pair = query.get("pair", [""])[0]
 
             try:
                 limit = max(
                     10,
-                    min(200, int(query.get("limit", ["80"])[0]))
+                    min(
+                        200,
+                        int(query.get("limit", ["80"])[0]),
+                    ),
                 )
-            except ValueError:
+            except (ValueError, TypeError):
                 limit = 80
 
             if not pair or pair == "ALL":
@@ -1175,11 +1268,17 @@ class Handler(BaseHTTPRequestHandler):
 
         if path in ("/api/start", "/api/generate"):
             bot.running = True
-            bot.request_scan.set()
+            started = bot.trigger_scan()
 
             return self.send_data({
                 "ok": True,
-                "message": "Immediate M1 scan requested",
+                "started": started,
+                "busy": not started,
+                "message": (
+                    "Instant scan started"
+                    if started
+                    else "Scan already running"
+                ),
             })
 
         if path == "/api/stop":
@@ -1203,7 +1302,7 @@ class Handler(BaseHTTPRequestHandler):
                     )
 
                 return self.send_data({
-                    "ok": bool(send_test())
+                    "ok": bool(send_test()),
                 })
 
             except Exception as exc:
@@ -1217,6 +1316,8 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         print("[HTTP]", fmt % args, flush=True)
 
+
+# ---------------- START ----------------
 
 def main():
     threading.Thread(
