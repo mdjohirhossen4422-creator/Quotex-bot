@@ -1,3 +1,1 @@
-Flask==3.1.2
-requests==2.32.5
-websocket-client==1.9.0
+# Add the trusted package providing market_qx_candles to this file if it is not preinstalled.
