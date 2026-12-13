@@ -1,1 +1,1 @@
-# Add the trusted package providing market_qx_candles to this file if it is not preinstalled.
+websocket-client>=1.8.0
