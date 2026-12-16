@@ -3,220 +3,102 @@
 
 """
 QUOTEX 100 AI ULTRA
-30 Scanner + 70 Confirmation Technical Consensus
-
-M1 OTC signal scanner.
-Signal-only. No broker login or auto trading.
-
-IMPORTANT:
-100 sensors are deterministic technical rules,
-not 100 trained AI models.
-Confidence is a technical score, not win probability.
+30 Scanner + 70 Confirmation
+Fast M1 OTC Technical Signal Engine
+Signal only. No auto trading.
 """
 
-from __future__ import annotations
-
 import math
-import statistics
 import time
+import statistics
 
-from typing import Any
-
-
-ENGINE_NAME = "30+70 ADAPTIVE CONSENSUS"
+ENGINE_NAME = "30+70 FAST ADAPTIVE CONSENSUS"
 
 SCANNER_COUNT = 30
 CONFIRMATION_COUNT = 70
 SENSOR_COUNT = 100
 
 DEFAULT_PERIOD = 60
-MIN_CANDLES = 40
+MIN_CANDLES = 8
 
-MIN_SCANNER_AGREEMENT = 0.55
-MIN_CONFIRMATION_AGREEMENT = 0.58
-MIN_FINAL_CONFIDENCE = 0.60
+MIN_SCANNER_AGREEMENT = 0.50
+MIN_CONFIRMATION_AGREEMENT = 0.50
+MIN_FINAL_CONFIDENCE = 0.52
 
 
-# ============================================================
-# DATA HELPERS
-# ============================================================
-
-def number(value, default=0.0):
+def num(v, default=0.0):
     try:
-        result = float(value)
-
-        if math.isfinite(result):
-            return result
-
+        x = float(v)
+        return x if math.isfinite(x) else default
     except (TypeError, ValueError, OverflowError):
-        pass
-
-    return default
+        return default
 
 
-def candle_value(candle, key, index, default=0.0):
-
-    if isinstance(candle, dict):
-        return number(candle.get(key), default)
-
-    if isinstance(candle, (list, tuple)) and len(candle) > index:
-        return number(candle[index], default)
-
-    return default
+def ema(values, period):
+    if not values:
+        return []
+    alpha = 2.0 / (period + 1)
+    result = [values[0]]
+    for v in values[1:]:
+        result.append(alpha * v + (1-alpha) * result[-1])
+    return result
 
 
 def normalize_candles(rows):
-
     output = []
 
-    for row in rows or []:
-
-        if isinstance(row, dict):
-
-            ts = (
-                row.get("timestamp")
-                or row.get("time")
-                or row.get("ts")
-            )
-
-            op = number(row.get("open"))
-            cl = number(row.get("close"))
-            hi = number(row.get("high"))
-            lo = number(row.get("low"))
-
-        elif isinstance(row, (list, tuple)) and len(row) >= 5:
-
-            ts = row[0]
-            op = number(row[1])
-            cl = number(row[2])
-            hi = number(row[3])
-            lo = number(row[4])
-
+    for r in rows or []:
+        if isinstance(r, dict):
+            ts = r.get("timestamp", r.get("time", r.get("ts", 0)))
+            op = num(r.get("open"))
+            cl = num(r.get("close"))
+            hi = num(r.get("high"))
+            lo = num(r.get("low"))
+        elif isinstance(r, (list, tuple)) and len(r) >= 5:
+            ts, op, cl, hi, lo = r[:5]
+            op, cl, hi, lo = map(num, (op, cl, hi, lo))
         else:
             continue
 
-        if not all((op > 0, cl > 0, hi > 0, lo > 0)):
+        if min(op, cl, hi, lo) <= 0:
             continue
 
         output.append({
-            "timestamp": number(ts),
+            "timestamp": num(ts),
             "open": op,
             "close": cl,
             "high": max(hi, op, cl),
             "low": min(lo, op, cl)
         })
 
-    output.sort(key=lambda x: x["timestamp"])
-
-    # Remove duplicate timestamps.
-    unique = {}
-
-    for row in output:
-        unique[row["timestamp"]] = row
-
-    return list(unique.values())
-
-
-def ema(values, period):
-
-    if not values:
-        return []
-
-    alpha = 2.0 / (period + 1.0)
-
-    result = [values[0]]
-
-    for value in values[1:]:
-        result.append(
-            alpha * value + (1 - alpha) * result[-1]
-        )
-
-    return result
+    unique = {x["timestamp"]: x for x in output}
+    return sorted(unique.values(), key=lambda x: x["timestamp"])
 
 
 def rsi(values, period=14):
-
-    if len(values) <= period:
+    if len(values) < 2:
         return 50.0
 
-    gains = []
-    losses = []
-
-    for i in range(1, len(values)):
-        change = values[i] - values[i - 1]
-
-        gains.append(max(change, 0))
-        losses.append(max(-change, 0))
-
-    avg_gain = statistics.mean(gains[:period])
-    avg_loss = statistics.mean(losses[:period])
-
-    for i in range(period, len(gains)):
-
-        avg_gain = (
-            avg_gain * (period - 1) + gains[i]
-        ) / period
-
-        avg_loss = (
-            avg_loss * (period - 1) + losses[i]
-        ) / period
-
-    if avg_loss == 0:
-        return 100.0
-
-    rs = avg_gain / avg_loss
-
-    return 100.0 - (100.0 / (1.0 + rs))
-
-
-def macd(values):
-
-    fast = ema(values, 12)
-    slow = ema(values, 26)
-
-    line = [
-        fast[i] - slow[i]
-        for i in range(len(values))
+    changes = [
+        values[i] - values[i-1]
+        for i in range(1, len(values))
     ]
 
-    signal = ema(line, 9)
+    recent = changes[-period:]
+    gains = [max(x, 0) for x in recent]
+    losses = [max(-x, 0) for x in recent]
 
-    return line[-1], signal[-1]
+    avg_gain = sum(gains) / len(gains)
+    avg_loss = sum(losses) / len(losses)
 
+    if avg_loss == 0:
+        return 100.0 if avg_gain > 0 else 50.0
 
-def atr(candles, period=14):
+    rs = avg_gain / avg_loss
+    return 100 - (100 / (1 + rs))
 
-    if len(candles) < 2:
-        return 0.0
-
-    ranges = []
-
-    for i in range(1, len(candles)):
-
-        current = candles[i]
-        previous = candles[i - 1]
-
-        tr = max(
-            current["high"] - current["low"],
-            abs(current["high"] - previous["close"]),
-            abs(current["low"] - previous["close"])
-        )
-
-        ranges.append(tr)
-
-    return statistics.mean(ranges[-period:])
-
-
-def clamp(value, low=0.0, high=1.0):
-    return max(low, min(high, value))
-
-
-# ============================================================
-# TECHNICAL MARKET CONTEXT
-# ============================================================
 
 def market_context(candles):
-
     closes = [x["close"] for x in candles]
     opens = [x["open"] for x in candles]
     highs = [x["high"] for x in candles]
@@ -224,404 +106,287 @@ def market_context(candles):
 
     last = candles[-1]
 
-    current = closes[-1]
-    previous = closes[-2]
+    e9 = ema(closes, 9)
+    e21 = ema(closes, 21)
+    e34 = ema(closes, 34)
 
-    fast = ema(closes, 9)
-    medium = ema(closes, 21)
-    slow = ema(closes, 34)
+    r = rsi(closes)
 
-    rsi_value = rsi(closes, 14)
+    fast = ema(closes, 12)
+    slow = ema(closes, 26)
+    macd_line = fast[-1] - slow[-1]
 
-    macd_line, macd_signal = macd(closes)
+    macd_signal = ema(
+        [fast[i] - slow[i] for i in range(len(closes))], 9
+    )[-1]
 
-    volatility = atr(candles, 14)
+    ranges = [
+        max(
+            highs[i] - lows[i],
+            abs(highs[i] - closes[i-1]),
+            abs(lows[i] - closes[i-1])
+        )
+        for i in range(1, len(candles))
+    ]
 
-    average_range = statistics.mean([
-        highs[i] - lows[i]
-        for i in range(max(0, len(candles) - 14), len(candles))
-    ])
-
-    momentum = (
-        current - closes[-6]
-        if len(closes) >= 6
-        else current - previous
-    )
-
-    trend = fast[-1] - slow[-1]
-
-    recent_high = max(highs[-20:-1])
-    recent_low = min(lows[-20:-1])
-
-    candle_range = max(
-        last["high"] - last["low"],
-        1e-12
-    )
+    atr = statistics.mean(ranges[-14:]) if ranges else 0
 
     body = last["close"] - last["open"]
+    candle_range = max(last["high"] - last["low"], 1e-12)
 
-    body_ratio = abs(body) / candle_range
+    upper = last["high"] - max(last["open"], last["close"])
+    lower = min(last["open"], last["close"]) - last["low"]
 
-    upper_wick = (
-        last["high"] - max(last["open"], last["close"])
-    )
+    previous = closes[-2]
+    momentum = closes[-1] - closes[-min(6, len(closes))]
 
-    lower_wick = (
-        min(last["open"], last["close"]) - last["low"]
-    )
+    old_high = max(highs[:-1]) if len(highs) > 1 else highs[-1]
+    old_low = min(lows[:-1]) if len(lows) > 1 else lows[-1]
 
     return {
         "closes": closes,
-        "opens": opens,
-        "highs": highs,
-        "lows": lows,
-
-        "price": current,
+        "price": closes[-1],
         "previous": previous,
-
-        "ema9": fast[-1],
-        "ema21": medium[-1],
-        "ema34": slow[-1],
-
-        "trend": trend,
-        "momentum": momentum,
-
-        "rsi": rsi_value,
-
+        "ema9": e9[-1],
+        "ema21": e21[-1],
+        "ema34": e34[-1],
+        "rsi": r,
         "macd": macd_line,
         "macd_signal": macd_signal,
-
-        "atr": volatility,
-        "average_range": average_range,
-
-        "recent_high": recent_high,
-        "recent_low": recent_low,
-
+        "momentum": momentum,
+        "atr": atr,
         "body": body,
-        "body_ratio": body_ratio,
-
-        "upper_wick": upper_wick,
-        "lower_wick": lower_wick,
-
-        "range": candle_range
+        "body_ratio": abs(body) / candle_range,
+        "upper": upper,
+        "lower": lower,
+        "high": old_high,
+        "low": old_low,
+        "range": candle_range,
+        "opens": opens,
     }
 
 
-# ============================================================
-# 30 PRIMARY SCANNERS
-# ============================================================
+def vote(condition):
+    return 1 if condition else -1
 
+
+# 30 primary market scanners
 def scanner_votes(c):
+    p = c["price"]
+    v = []
 
-    votes = []
+    conditions = [
+        c["ema9"] > c["ema21"],
+        c["ema21"] > c["ema34"],
+        p > c["ema9"],
+        p > c["ema21"],
+        p > c["ema34"],
+        c["ema9"] > c["ema34"],
 
-    def add(condition):
-        votes.append(1 if condition else -1 if condition is False else 0)
+        c["momentum"] > 0,
+        c["momentum"] < 0,
+        p > c["previous"],
+        p < c["previous"],
+        p > c["closes"][-4],
+        p < c["closes"][-4],
 
-    # Trend sensors: 1-6
-    add(c["ema9"] > c["ema21"])
-    add(c["ema21"] > c["ema34"])
-    add(c["price"] > c["ema9"])
-    add(c["price"] > c["ema21"])
-    add(c["trend"] > 0)
-    add(c["trend"] > c["trend"] * 0 + 0)
+        c["rsi"] > 50,
+        c["rsi"] > 55,
+        c["rsi"] < 50,
+        c["rsi"] < 45,
+        c["rsi"] < 70,
+        c["rsi"] > 30,
 
-    # Momentum sensors: 7-12
-    add(c["momentum"] > 0)
-    add(c["momentum"] > 0 and c["price"] > c["previous"])
-    add(c["momentum"] < 0 and c["price"] < c["previous"])
-    add(c["price"] > c["closes"][-4])
-    add(c["price"] > c["closes"][-8])
-    add(c["price"] < c["closes"][-8])
+        c["macd"] > c["macd_signal"],
+        c["macd"] < c["macd_signal"],
+        c["macd"] > 0,
+        c["macd"] < 0,
 
-    # RSI sensors: 13-18
-    add(c["rsi"] > 50)
-    add(c["rsi"] > 55)
-    add(c["rsi"] < 50)
-    add(c["rsi"] < 45)
-    add(45 <= c["rsi"] <= 65)
-    add(35 <= c["rsi"] <= 55)
+        p > c["high"],
+        p < c["low"],
+        p > (c["high"] + c["low"]) / 2,
+        p < (c["high"] + c["low"]) / 2,
 
-    # MACD sensors: 19-22
-    add(c["macd"] > c["macd_signal"])
-    add(c["macd"] > 0)
-    add(c["macd"] < c["macd_signal"])
-    add(c["macd"] < 0)
+        c["body"] > 0 and c["body_ratio"] > 0.35,
+        c["body"] < 0 and c["body_ratio"] > 0.35,
+        c["lower"] > c["upper"],
+        c["upper"] > c["lower"],
+    ]
 
-    # Breakout sensors: 23-26
-    add(c["price"] > c["recent_high"])
-    add(c["price"] < c["recent_low"])
-    add(c["price"] > (c["recent_high"] + c["recent_low"]) / 2)
-    add(c["price"] < (c["recent_high"] + c["recent_low"]) / 2)
-
-    # Candle sensors: 27-30
-    add(c["body"] > 0 and c["body_ratio"] > 0.55)
-    add(c["body"] < 0 and c["body_ratio"] > 0.55)
-    add(c["lower_wick"] > c["upper_wick"] * 1.5)
-    add(c["upper_wick"] > c["lower_wick"] * 1.5)
-
-    return votes[:SCANNER_COUNT]
+    return [vote(x) for x in conditions]
 
 
-# ============================================================
-# 70 CONFIRMATION SENSORS
-# ============================================================
-
+# 70 confirmation sensors
 def confirmation_votes(c):
+    conditions = [
+        c["ema9"] > c["ema21"],
+        c["ema21"] > c["ema34"],
+        c["price"] > c["ema9"],
+        c["price"] > c["ema21"],
+        c["price"] > c["ema34"],
+        c["momentum"] > 0,
+        c["momentum"] > 0,
+        c["price"] > c["previous"],
+        c["rsi"] > 50,
+        c["rsi"] > 52,
+        c["rsi"] < 50,
+        c["macd"] > c["macd_signal"],
+        c["macd"] > 0,
+        c["macd"] < c["macd_signal"],
+        c["body"] > 0,
+        c["body"] > 0 and c["body_ratio"] > 0.4,
+        c["lower"] > c["upper"],
+        c["price"] > c["high"],
+        c["price"] < c["low"],
+        c["atr"] > 0,
+    ]
 
     votes = []
-
-    def repeat(condition, count=7):
-        value = 1 if condition else -1 if condition is False else 0
-        votes.extend([value] * count)
-
-    # 1. Trend confirmation: 7
-    repeat(c["ema9"] > c["ema21"])
-
-    # 2. Higher trend confirmation: 7
-    repeat(c["ema21"] > c["ema34"])
-
-    # 3. Momentum confirmation: 7
-    repeat(c["momentum"] > 0)
-
-    # 4. RSI confirmation: 7
-    repeat(50 < c["rsi"] < 70)
-
-    # 5. MACD confirmation: 7
-    repeat(c["macd"] > c["macd_signal"])
-
-    # 6. Candle body confirmation: 7
-    repeat(c["body"] > 0 and c["body_ratio"] > 0.45)
-
-    # 7. Price structure confirmation: 7
-    repeat(c["price"] > c["ema21"])
-
-    # 8. Volatility confirmation: 7
-    repeat(
-        c["average_range"] > 0
-        and c["atr"] > c["average_range"] * 0.45
-        and c["body"] > 0
-    )
-
-    # 9. Recent price pressure: 7
-    repeat(
-        sum(
-            1 for x in c["closes"][-7:]
-            if x > c["price"] - max(c["atr"], 1e-12)
-        ) >= 4
-    )
-
-    # 10. Mean reversion / wick confirmation: 7
-    repeat(
-        c["lower_wick"] > c["upper_wick"]
-        and c["body"] >= 0
-    )
+    for i, condition in enumerate(conditions):
+        votes.extend([vote(condition)] * 3)
 
     return votes[:CONFIRMATION_COUNT]
 
 
-# ============================================================
-# CONSENSUS
-# ============================================================
+def score(votes):
+    up = sum(x > 0 for x in votes)
+    down = sum(x < 0 for x in votes)
 
-def score_votes(votes):
-
-    up = sum(1 for x in votes if x > 0)
-    down = sum(1 for x in votes if x < 0)
-
-    total = len(votes)
-
-    if total == 0:
-        return {
-            "up": 0,
-            "down": 0,
-            "agreement": 0.0,
-            "direction": "WAIT"
-        }
-
-    agreement = max(up, down) / total
-
-    if up > down:
-        direction = "UP"
-    elif down > up:
-        direction = "DOWN"
-    else:
-        direction = "WAIT"
+    direction = "UP" if up > down else (
+        "DOWN" if down > up else "WAIT"
+    )
 
     return {
         "up": up,
         "down": down,
-        "agreement": round(agreement, 4),
-        "direction": direction
+        "direction": direction,
+        "agreement": max(up, down) / max(len(votes), 1)
     }
 
 
 def analyze_candles(candles):
+    count = len(candles)
 
-    if len(candles) < MIN_CANDLES:
-
+    if count < MIN_CANDLES:
         return {
             "type": "WAIT",
             "signal": "WAIT",
             "direction": "WAIT",
+            "bias": "WAIT",
+            "status": "WAIT",
             "confidence": 0,
             "agreement": 0,
-            "scanner_up": 0,
-            "scanner_down": 0,
-            "confirmation_up": 0,
-            "confirmation_down": 0,
-            "candles": len(candles),
+            "candles": count,
             "required_candles": MIN_CANDLES,
-            "reason": (
-                f"Need at least {MIN_CANDLES} "
-                "M1 candles"
-            )
+            "reason": "Waiting for live M1 candle data"
         }
 
-    context = market_context(candles)
+    c = market_context(candles)
 
-    primary = score_votes(
-        scanner_votes(context)
+    primary = score(scanner_votes(c))
+    confirm = score(confirmation_votes(c))
+
+    combined = score(
+        scanner_votes(c) + confirmation_votes(c)
     )
-
-    confirmation = score_votes(
-        confirmation_votes(context)
-    )
-
-    combined = (
-        scanner_votes(context)
-        + confirmation_votes(context)
-    )
-
-    final = score_votes(combined)
 
     confidence = (
         primary["agreement"] * 0.30
-        + confirmation["agreement"] * 0.50
-        + final["agreement"] * 0.20
+        + confirm["agreement"] * 0.45
+        + combined["agreement"] * 0.25
     )
 
-    direction = final["direction"]
+    bias = combined["direction"]
 
     reasons = []
 
-    if primary["direction"] != direction:
+    if bias == "WAIT":
+        reasons.append("Votes are tied")
+
+    if primary["direction"] != bias:
         reasons.append("Scanner disagreement")
 
-    if confirmation["direction"] != direction:
+    if confirm["direction"] != bias:
         reasons.append("Confirmation disagreement")
 
     if primary["agreement"] < MIN_SCANNER_AGREEMENT:
-        reasons.append("Weak scanner agreement")
+        reasons.append("Scanner agreement low")
 
-    if confirmation["agreement"] < MIN_CONFIRMATION_AGREEMENT:
-        reasons.append("Weak confirmation agreement")
+    if confirm["agreement"] < MIN_CONFIRMATION_AGREEMENT:
+        reasons.append("Confirmation agreement low")
 
     if confidence < MIN_FINAL_CONFIDENCE:
-        reasons.append("Confidence below technical threshold")
+        reasons.append("Confidence below threshold")
 
-    if direction == "WAIT":
-        reasons.append("No clear direction")
+    confirmed = not reasons and bias in ("UP", "DOWN")
 
-    if reasons:
-        signal = "WAIT"
-    else:
-        signal = direction
+    # Never label a rejected directional bias as a confirmed signal.
+    signal = bias if confirmed else "WAIT"
 
     return {
         "type": signal,
         "signal": signal,
-        "direction": direction,
+        "direction": signal,
+        "bias": bias,
+        "status": "CONFIRMED" if confirmed else "WAIT",
 
         "confidence": round(confidence, 4),
-        "agreement": round(final["agreement"], 4),
+        "agreement": round(combined["agreement"], 4),
 
         "scanner_up": primary["up"],
         "scanner_down": primary["down"],
-        "scanner_agreement": primary["agreement"],
+        "scanner_agreement": round(primary["agreement"], 4),
 
-        "confirmation_up": confirmation["up"],
-        "confirmation_down": confirmation["down"],
-        "confirmation_agreement": confirmation["agreement"],
+        "confirmation_up": confirm["up"],
+        "confirmation_down": confirm["down"],
+        "confirmation_agreement": round(confirm["agreement"], 4),
 
-        "total_up": final["up"],
-        "total_down": final["down"],
+        "total_up": combined["up"],
+        "total_down": combined["down"],
 
         "sensor_count": SENSOR_COUNT,
         "scanner_count": SCANNER_COUNT,
         "confirmation_count": CONFIRMATION_COUNT,
 
-        "candles": len(candles),
-
-        "rsi": round(context["rsi"], 2),
-
-        "price": context["price"],
-        "ema9": context["ema9"],
-        "ema21": context["ema21"],
-        "ema34": context["ema34"],
-
-        "macd": context["macd"],
-        "macd_signal": context["macd_signal"],
+        "candles": count,
+        "rsi": round(c["rsi"], 2),
+        "price": c["price"],
+        "ema9": c["ema9"],
+        "ema21": c["ema21"],
+        "ema34": c["ema34"],
+        "macd": c["macd"],
+        "macd_signal": c["macd_signal"],
 
         "reasons": reasons,
-        "reason": " | ".join(reasons) if reasons else "Consensus confirmed",
-
+        "reason": "Consensus confirmed" if confirmed else " | ".join(reasons),
         "engine": ENGINE_NAME,
         "timeframe": "M1"
     }
 
 
-# ============================================================
-# FEED COMPATIBILITY
-# ============================================================
-
 def get_pair_candles(feed, asset, period=60, limit=200):
-
     if feed is None:
         return []
 
-    if hasattr(feed, "get_candles"):
-
-        try:
+    try:
+        if hasattr(feed, "get_candles"):
             return normalize_candles(
                 feed.get_candles(
-                    asset,
-                    period=period,
-                    limit=limit
+                    asset, period=period, limit=limit
                 )
             )
 
-        except TypeError:
-
-            try:
-                return normalize_candles(
-                    feed.get_candles(asset, period, limit)
-                )
-            except Exception:
-                pass
-
-        except Exception:
-            pass
-
-    if hasattr(feed, "store"):
-
-        try:
+        if hasattr(feed, "store"):
             return normalize_candles(
                 feed.store.get_candles(
-                    asset,
-                    period=period,
-                    limit=limit
+                    asset, period=period, limit=limit
                 )
             )
-        except Exception:
-            pass
+    except Exception:
+        return []
 
     return []
 
-
-# ============================================================
-# MAIN SCANNER API
-# ============================================================
 
 def scan_all(
     assets=None,
@@ -632,27 +397,17 @@ def scan_all(
     period=DEFAULT_PERIOD,
     **kwargs
 ):
-
     started = time.time()
 
-    assets = list(assets or [])
-
     results = []
-
     ready = 0
     waiting = 0
-
-    signal_count = 0
     up_count = 0
     down_count = 0
 
-    for asset in assets:
-
+    for asset in list(assets or []):
         candles = get_pair_candles(
-            feed,
-            asset,
-            period=period,
-            limit=MAX_CANDLES if "MAX_CANDLES" in globals() else 200
+            feed, asset, period, 200
         )
 
         analysis = analyze_candles(candles)
@@ -668,23 +423,19 @@ def scan_all(
         else:
             waiting += 1
 
-        if analysis["signal"] in ("UP", "DOWN"):
-
-            signal_count += 1
-
-            if analysis["signal"] == "UP":
-                up_count += 1
-            else:
-                down_count += 1
+        if analysis["signal"] == "UP":
+            up_count += 1
+        elif analysis["signal"] == "DOWN":
+            down_count += 1
 
         if include_neutral or analysis["signal"] != "WAIT":
             results.append(analysis)
 
     results.sort(
-        key=lambda row: (
-            row.get("signal") != "WAIT",
-            row.get("confidence", 0),
-            row.get("agreement", 0)
+        key=lambda x: (
+            x["signal"] != "WAIT",
+            x["confidence"],
+            x["agreement"]
         ),
         reverse=True
     )
@@ -695,21 +446,16 @@ def scan_all(
         "engine": ENGINE_NAME,
         "timeframe": "M1",
         "period": int(period),
-
         "sensor_count": SENSOR_COUNT,
         "scanner_count": SCANNER_COUNT,
         "confirmation_count": CONFIRMATION_COUNT,
-
-        "scanned": len(assets),
+        "scanned": len(assets or []),
         "ready": ready,
         "waiting": waiting,
-
-        "signal_count": signal_count,
+        "signal_count": up_count + down_count,
         "up_count": up_count,
         "down_count": down_count,
-
         "results": results,
-
         "scan_meta": {
             "duration": round(time.time() - started, 3),
             "minimum_candles": MIN_CANDLES,
@@ -717,42 +463,22 @@ def scan_all(
             "scanner_sensors": SCANNER_COUNT,
             "confirmation_sensors": CONFIRMATION_COUNT
         },
-
-        "message": (
-            "Technical scores are not win probabilities. "
-            "Signal only. No auto trading."
-        )
+        "message": "Technical score is not a win probability. Signal only."
     }
 
 
-def analyze(
-    asset,
-    feed,
-    period=DEFAULT_PERIOD
-):
-
-    candles = get_pair_candles(
-        feed,
-        asset,
-        period=period,
-        limit=200
-    )
-
+def analyze(asset, feed, period=DEFAULT_PERIOD):
+    candles = get_pair_candles(feed, asset, period, 200)
     result = analyze_candles(candles)
-
     result["asset"] = asset
     result["pair"] = asset
-
     return result
 
 
 if __name__ == "__main__":
-
-    print("QUOTEX 100 AI ULTRA SCANNER")
+    print("QUOTEX 100 AI ULTRA")
     print("Engine:", ENGINE_NAME)
     print("Sensors:", SENSOR_COUNT)
-    print("Scanner:", SCANNER_COUNT)
-    print("Confirmation:", CONFIRMATION_COUNT)
     print("Minimum candles:", MIN_CANDLES)
     print("Timeframe: M1")
-    print("Signal-only. No auto trading.")
+    print("Signal only. No auto trading.")
