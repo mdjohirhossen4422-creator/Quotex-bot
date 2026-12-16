@@ -4,7 +4,10 @@
 """
 QUOTEX MARKETQX FEED ENGINE
 M1 OTC live ticks + historical candle receiver.
-Signal-only. No broker login or auto trading.
+
+Signal-only.
+No broker login automation.
+No auto trading.
 """
 
 from __future__ import annotations
@@ -17,17 +20,21 @@ import threading
 import time
 import traceback
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from decimal import Decimal, InvalidOperation
 from typing import Callable, Optional
 
 import websocket
 
 
+# =========================================================
+# BASIC HELPERS
+# =========================================================
+
 def finite_positive(value):
     try:
         n = float(value)
-        if n > 0 and n < float("inf") and n == n:
+        if 0 < n < float("inf") and n == n:
             return n
     except (TypeError, ValueError, OverflowError):
         pass
@@ -37,20 +44,25 @@ def finite_positive(value):
 def normalize_timestamp(value):
     try:
         ts = float(value)
+
         if ts > 100_000_000_000:
             ts /= 1000.0
+
         if ts <= 0:
             return None
+
         return ts
+
     except (TypeError, ValueError, OverflowError):
         return None
 
 
 def decode_tick_row(row):
-    if not isinstance(row, (list, tuple)) or len(row) < 4:
+
+    if not isinstance(row, (list, tuple)):
         return None
 
-    if not isinstance(row[0], str):
+    if len(row) < 4 or not isinstance(row[0], str):
         return None
 
     asset = row[0].strip()
@@ -59,37 +71,56 @@ def decode_tick_row(row):
     if not asset or ts is None:
         return None
 
-    direction = 0
     price = None
+    direction = 0
 
     if len(row) == 4:
+
         price = finite_positive(row[2])
         direction = row[3]
 
     elif len(row) == 5:
+
         try:
             whole = int(row[2])
             fraction = int(row[3])
+
             if fraction < 0:
                 return None
+
             price = finite_positive(
                 Decimal(f"{whole}.{fraction}")
             )
+
             direction = row[4]
-        except (TypeError, ValueError, InvalidOperation):
+
+        except (
+            TypeError,
+            ValueError,
+            InvalidOperation
+        ):
             return None
 
     else:
+
         try:
             whole = int(row[3])
             fraction = int(row[4])
+
             if fraction < 0:
                 return None
+
             price = finite_positive(
                 Decimal(f"{whole}.{fraction}")
             )
+
             direction = row[5]
-        except (TypeError, ValueError, InvalidOperation):
+
+        except (
+            TypeError,
+            ValueError,
+            InvalidOperation
+        ):
             price = finite_positive(row[2])
             direction = row[3]
 
@@ -99,6 +130,70 @@ def decode_tick_row(row):
     return asset, ts, price, direction
 
 
+def normalize_candle(row):
+
+    if isinstance(row, dict):
+
+        ts = (
+            row.get("timestamp")
+            or row.get("time")
+            or row.get("ts")
+            or row.get("at")
+        )
+
+        try:
+            o = finite_positive(row.get("open"))
+            c = finite_positive(row.get("close"))
+            h = finite_positive(row.get("high"))
+            l = finite_positive(row.get("low"))
+
+            ts = normalize_timestamp(ts)
+
+            if None in (ts, o, c, h, l):
+                return None
+
+            return [
+                int(ts),
+                o,
+                c,
+                h,
+                l
+            ]
+
+        except Exception:
+            return None
+
+    if isinstance(row, (list, tuple)) and len(row) >= 5:
+
+        try:
+            ts = normalize_timestamp(row[0])
+
+            o = finite_positive(row[1])
+            c = finite_positive(row[2])
+            h = finite_positive(row[3])
+            l = finite_positive(row[4])
+
+            if None in (ts, o, c, h, l):
+                return None
+
+            return [
+                int(ts),
+                o,
+                c,
+                h,
+                l
+            ]
+
+        except Exception:
+            return None
+
+    return None
+
+
+# =========================================================
+# CANDLE BUILDER
+# =========================================================
+
 class CandleBuilder:
 
     def __init__(
@@ -107,6 +202,7 @@ class CandleBuilder:
         on_closed: Optional[Callable] = None,
         maxlen=600
     ):
+
         self.period = int(period)
 
         if self.period <= 0:
@@ -114,10 +210,12 @@ class CandleBuilder:
 
         self.candles = OrderedDict()
         self.maxlen = int(maxlen)
+
         self.on_closed = on_closed
         self.lock = threading.RLock()
 
     def add(self, ts, price):
+
         ts = normalize_timestamp(ts)
         price = finite_positive(price)
 
@@ -135,6 +233,7 @@ class CandleBuilder:
                 old_rows = []
 
                 for old_bucket in list(self.candles.keys()):
+
                     if old_bucket < bucket:
                         old_rows.append(
                             self.candles.pop(old_bucket)
@@ -143,9 +242,12 @@ class CandleBuilder:
                         break
 
                 for row in old_rows:
+
                     if self.on_closed:
+
                         try:
                             self.on_closed(list(row))
+
                         except Exception:
                             traceback.print_exc()
 
@@ -163,6 +265,7 @@ class CandleBuilder:
                     self.candles.popitem(last=False)
 
             else:
+
                 current[2] = price
                 current[3] = max(current[3], price)
                 current[4] = min(current[4], price)
@@ -171,16 +274,22 @@ class CandleBuilder:
 
     @property
     def closed(self):
+
         with self.lock:
             rows = list(self.candles.values())
             return [list(x) for x in rows[:-1]]
 
     @property
     def forming(self):
+
         with self.lock:
             rows = list(self.candles.values())
             return list(rows[-1]) if rows else None
 
+
+# =========================================================
+# MARKET QX
+# =========================================================
 
 class MarketQX:
 
@@ -188,11 +297,16 @@ class MarketQX:
     ORIGIN = "https://market-qx.info"
 
     HISTORY_EVENTS = {
+        "history/load",
         "history/list/v2",
-        "chart_notification/get",
         "history/list",
         "history",
-        "chart_notification"
+        "chart_notification/get",
+        "chart_notification",
+        "candles",
+        "candle",
+        "history/data",
+        "history/response"
     }
 
     def __init__(
@@ -226,8 +340,8 @@ class MarketQX:
 
         self._ws = None
         self._stop = threading.Event()
-        self._pending = None
 
+        self._pending = None
         self._tick_cb = None
 
         self.connected = False
@@ -241,8 +355,15 @@ class MarketQX:
         self.history_responses = 0
         self.history_rows = 0
         self.history_errors = 0
+        self.history_requests = 0
+
+        self._requested_assets = set()
+        self._last_history_request = {}
+
+    # -----------------------------------------------------
 
     def _headers(self):
+
         return {
             "Accept-Encoding": "gzip, deflate, br",
             "Accept-Language": "en-US,en;q=0.9",
@@ -263,7 +384,10 @@ class MarketQX:
             )
         }
 
+    # -----------------------------------------------------
+
     def _proxy_options(self):
+
         proxy = self.proxy.strip()
 
         if not proxy:
@@ -277,6 +401,7 @@ class MarketQX:
         auth = None
 
         if "@" in proxy:
+
             credentials, proxy = proxy.rsplit("@", 1)
 
             if ":" in credentials:
@@ -300,15 +425,25 @@ class MarketQX:
 
         return options
 
+    # -----------------------------------------------------
+
     def connect(self, wait_instruments=75.0):
 
         self._stop.clear()
+
+        print(
+            "MARKETQX CONNECTING:",
+            self.url,
+            flush=True
+        )
 
         self._ws = websocket.create_connection(
             self.url,
             header=self._headers(),
             timeout=20,
-            sslopt={"cert_reqs": ssl.CERT_REQUIRED},
+            sslopt={
+                "cert_reqs": ssl.CERT_REQUIRED
+            },
             **self._proxy_options()
         )
 
@@ -318,10 +453,11 @@ class MarketQX:
         second = self._ws.recv()
 
         if self.verbose:
+
             print(
                 "MARKETQX HANDSHAKE:",
-                repr(first)[:180],
-                repr(second)[:180],
+                repr(first)[:200],
+                repr(second)[:200],
                 flush=True
             )
 
@@ -332,6 +468,7 @@ class MarketQX:
             daemon=True,
             name="marketqx-receiver"
         )
+
         self._recv_thread.start()
 
         self._ping_thread = threading.Thread(
@@ -339,9 +476,11 @@ class MarketQX:
             daemon=True,
             name="marketqx-keepalive"
         )
+
         self._ping_thread.start()
 
         if self.ssid:
+
             auth = {
                 "session": self.ssid,
                 "isDemo": 1,
@@ -355,20 +494,40 @@ class MarketQX:
                 + "]"
             )
 
+            print(
+                "MARKETQX AUTH REQUEST SENT",
+                flush=True
+            )
+
         if wait_instruments:
+
             self.instruments_ready.wait(
                 float(wait_instruments)
             )
 
+        print(
+            "MARKETQX CONNECTED:",
+            self.connected,
+            "instruments=",
+            len(self.instruments),
+            flush=True
+        )
+
         return self
+
+    # -----------------------------------------------------
 
     def send(self, message):
 
         if self._ws is None or self._stop.is_set():
-            return
+            return False
 
         with self._send_lock:
             self._ws.send(message)
+
+        return True
+
+    # -----------------------------------------------------
 
     def _keepalive(self):
 
@@ -378,18 +537,23 @@ class MarketQX:
                 self.send('42["tick"]')
 
             except Exception as exc:
+
                 if not self._stop.is_set():
+
                     print(
                         "MARKETQX KEEPALIVE ERROR:",
                         repr(exc),
                         flush=True
                     )
 
+    # -----------------------------------------------------
+
     def _recv_loop(self):
 
         while not self._stop.is_set():
 
             try:
+
                 message = self._ws.recv()
 
                 if message is not None:
@@ -401,6 +565,7 @@ class MarketQX:
             except Exception as exc:
 
                 if not self._stop.is_set():
+
                     self.connected = False
 
                     print(
@@ -411,15 +576,21 @@ class MarketQX:
 
                 time.sleep(0.5)
 
+    # =====================================================
+    # SOCKET.IO DISPATCH
+    # =====================================================
+
     def _dispatch(self, message):
 
         if self.verbose:
+
             print(
                 "RAW:",
-                repr(message)[:300],
+                repr(message)[:500],
                 flush=True
             )
 
+        # Binary attachment.
         if isinstance(message, bytes):
 
             body = (
@@ -429,20 +600,36 @@ class MarketQX:
             )
 
             try:
+
                 data = json.loads(
                     body.decode("utf-8")
                 )
 
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except (
+                UnicodeDecodeError,
+                json.JSONDecodeError
+            ):
+
                 if self.verbose:
+
                     print(
-                        "BINARY JSON DECODE FAILED",
+                        "BINARY JSON DECODE FAILED:",
+                        repr(message)[:250],
                         flush=True
                     )
+
                 return
 
             event = self._pending
             self._pending = None
+
+            if self.verbose:
+
+                print(
+                    "BINARY ATTACHMENT EVENT:",
+                    repr(event),
+                    flush=True
+                )
 
             self._store(event, data)
             return
@@ -450,10 +637,12 @@ class MarketQX:
         text = str(message).strip()
 
         if text == "2":
+
             try:
                 self.send("3")
             except Exception:
                 pass
+
             return
 
         if not (
@@ -463,16 +652,30 @@ class MarketQX:
             return
 
         try:
+
             payload = json.loads(
                 text[text.find("["):]
             )
+
         except (ValueError, TypeError):
+
+            if self.verbose:
+
+                print(
+                    "SOCKET EVENT JSON ERROR:",
+                    repr(text)[:300],
+                    flush=True
+                )
+
             return
 
         if not isinstance(payload, list) or not payload:
             return
 
         event = payload[0]
+
+        if not isinstance(event, str):
+            return
 
         self._pending = event
 
@@ -485,11 +688,25 @@ class MarketQX:
             isinstance(data, dict)
             and data.get("_placeholder")
         ):
+
+            if self.verbose:
+
+                print(
+                    "BINARY PLACEHOLDER:",
+                    event,
+                    repr(data),
+                    flush=True
+                )
+
             return
 
         self._pending = None
 
         self._store(event, data)
+
+    # =====================================================
+    # ASSET RESOLUTION
+    # =====================================================
 
     def _resolve_asset(self, value):
 
@@ -508,130 +725,196 @@ class MarketQX:
 
         return value
 
-    def _looks_like_candle(self, row):
+    # =====================================================
+    # HISTORY PARSER
+    # =====================================================
 
-        if isinstance(row, dict):
+    def _is_history_event(self, event):
 
-            keys = {
-                "open", "close", "high", "low"
-            }
+        if not isinstance(event, str):
+            return False
 
-            return (
-                keys.issubset(row.keys())
-                and any(
-                    k in row
-                    for k in ("time", "timestamp", "ts")
-                )
-            )
+        event_lower = event.lower()
 
-        if isinstance(row, (list, tuple)) and len(row) >= 5:
+        if event in self.HISTORY_EVENTS:
+            return True
 
-            try:
-                values = [float(x) for x in row[:5]]
+        return (
+            "history" in event_lower
+            or "candle" in event_lower
+            or "chart_notification" in event_lower
+        )
 
-                ts = values[0]
+    # -----------------------------------------------------
 
-                return (
-                    ts > 1000000000
-                    and min(values[1:]) > 0
-                )
+    def _find_rows(self, data):
 
-            except (TypeError, ValueError, OverflowError):
-                return False
+        if isinstance(data, list):
 
-        return False
+            if data and all(
+                normalize_candle(row) is not None
+                for row in data
+            ):
+                return data
+
+            return None
+
+        if not isinstance(data, dict):
+            return None
+
+        keys = (
+            "candles",
+            "history",
+            "data",
+            "result",
+            "items",
+            "rows",
+            "records",
+            "quotes"
+        )
+
+        for key in keys:
+
+            value = data.get(key)
+
+            if isinstance(value, list):
+
+                found = self._find_rows(value)
+
+                if found is not None:
+                    return found
+
+            elif isinstance(value, dict):
+
+                found = self._find_rows(value)
+
+                if found is not None:
+                    return found
+
+        return None
+
+    # -----------------------------------------------------
+
+    def _find_asset(self, data):
+
+        if not isinstance(data, dict):
+            return None
+
+        keys = (
+            "asset",
+            "symbol",
+            "active",
+            "instrument",
+            "name",
+            "ticker"
+        )
+
+        for key in keys:
+
+            value = data.get(key)
+
+            if value is not None and not isinstance(value, (dict, list)):
+                return self._resolve_asset(value)
+
+        for key in (
+            "data",
+            "result",
+            "history",
+            "payload"
+        ):
+
+            value = data.get(key)
+
+            if isinstance(value, dict):
+
+                asset = self._find_asset(value)
+
+                if asset:
+                    return asset
+
+        return None
+
+    # -----------------------------------------------------
 
     def _extract_history(self, event, data):
 
-        if event not in self.HISTORY_EVENTS:
+        if not self._is_history_event(event):
             return
 
-        asset = None
-        rows = None
+        print(
+            "HISTORY EVENT RECEIVED:",
+            repr(event),
+            flush=True
+        )
 
-        if isinstance(data, dict):
+        if self.verbose:
 
-            asset = (
-                data.get("asset")
-                or data.get("symbol")
-                or data.get("active")
-                or data.get("instrument")
+            print(
+                "HISTORY RAW DATA:",
+                repr(data)[:1200],
+                flush=True
             )
 
-            rows = (
-                data.get("candles")
-                or data.get("history")
-                or data.get("data")
-                or data.get("result")
-            )
+        asset = self._find_asset(data)
+        rows = self._find_rows(data)
 
-            if isinstance(rows, dict):
-                rows = (
-                    rows.get("candles")
-                    or rows.get("history")
-                    or rows.get("data")
-                )
+        # Some servers return [asset, rows].
+        if (
+            isinstance(data, (list, tuple))
+            and len(data) >= 2
+            and isinstance(data[0], (str, int))
+            and isinstance(data[1], list)
+        ):
 
-        elif isinstance(data, (list, tuple)):
-
-            # Some responses may contain:
-            # [asset, candle_rows]
-            if (
-                len(data) >= 2
-                and isinstance(data[0], (str, int))
-                and isinstance(data[1], list)
-            ):
-                asset = data[0]
-                rows = data[1]
-
-            # Or a direct candle-row list.
-            elif data and all(
-                self._looks_like_candle(x)
-                for x in data
-            ):
-                rows = data
+            asset = self._resolve_asset(data[0])
+            rows = data[1]
 
         if not isinstance(rows, list):
-            if self.verbose:
-                print(
-                    "HISTORY FORMAT NOT RECOGNIZED:",
-                    event,
-                    repr(data)[:500],
-                    flush=True
-                )
+
+            self.history_errors += 1
+
+            print(
+                "HISTORY FORMAT NOT RECOGNIZED:",
+                repr(event),
+                "data=",
+                repr(data)[:800],
+                flush=True
+            )
+
             return
 
         if not asset:
 
-            if self.verbose:
-                print(
-                    "HISTORY RESPONSE WITHOUT ASSET:",
-                    event,
-                    "rows=",
-                    len(rows),
-                    flush=True
-                )
+            print(
+                "HISTORY RESPONSE WITHOUT ASSET:",
+                repr(event),
+                "rows=",
+                len(rows),
+                flush=True
+            )
 
+            # Do not guess which of the 62 assets owns these candles.
             return
 
-        asset = self._resolve_asset(asset)
+        valid = []
 
-        if not asset:
-            return
+        for row in rows:
 
-        valid = [
-            row for row in rows
-            if self._looks_like_candle(row)
-        ]
+            candle = normalize_candle(row)
+
+            if candle is not None:
+                valid.append(candle)
 
         if not valid:
-            if self.verbose:
-                print(
-                    "HISTORY HAS NO VALID CANDLES:",
-                    asset,
-                    repr(rows[:2]),
-                    flush=True
-                )
+
+            print(
+                "HISTORY HAS NO VALID CANDLES:",
+                asset,
+                "rows=",
+                len(rows),
+                flush=True
+            )
+
             return
 
         with self._history_lock:
@@ -642,27 +925,19 @@ class MarketQX:
 
             for row in old + valid:
 
-                if isinstance(row, dict):
-                    ts = (
-                        row.get("timestamp")
-                        or row.get("time")
-                        or row.get("ts")
-                    )
-                else:
-                    ts = row[0]
+                candle = normalize_candle(row)
 
-                try:
-                    ts = int(float(ts))
-                    if ts > 10000000000:
-                        ts //= 1000
-                    combined[ts] = row
-                except (TypeError, ValueError, OverflowError):
-                    continue
+                if candle is not None:
+                    combined[candle[0]] = candle
 
-            self.history[asset] = [
-                combined[k]
-                for k in sorted(combined)
-            ][-1000:]
+            result = [
+                combined[key]
+                for key in sorted(combined)
+            ]
+
+            self.history[asset] = result[-1000:]
+
+            total = len(self.history[asset])
 
             self.history_responses += 1
             self.history_rows += len(valid)
@@ -670,22 +945,43 @@ class MarketQX:
         print(
             "MARKETQX HISTORY RECEIVED:",
             asset,
-            "rows=",
+            "new_rows=",
             len(valid),
             "total=",
-            len(self.history[asset]),
+            total,
             flush=True
         )
 
+    # =====================================================
+    # EVENT STORE
+    # =====================================================
+
     def _store(self, event, data):
 
-        if event == "instruments/list" and isinstance(data, list):
+        if self.verbose:
+
+            print(
+                "EVENT STORE:",
+                repr(event),
+                "type=",
+                type(data).__name__,
+                flush=True
+            )
+
+        # Instruments.
+        if (
+            event == "instruments/list"
+            and isinstance(data, list)
+        ):
 
             count = 0
 
             for row in data:
 
-                if isinstance(row, (list, tuple)) and len(row) > 3:
+                if (
+                    isinstance(row, (list, tuple))
+                    and len(row) > 3
+                ):
 
                     symbol = str(row[1])
 
@@ -707,10 +1003,12 @@ class MarketQX:
                     )
 
                     if symbol:
+
                         self.instruments[str(symbol)] = row
                         count += 1
 
             if count:
+
                 self.instruments_ready.set()
 
                 print(
@@ -719,10 +1017,13 @@ class MarketQX:
                     flush=True
                 )
 
-        # Process history independently from tick messages.
+        # History.
         try:
+
             self._extract_history(event, data)
+
         except Exception as exc:
+
             self.history_errors += 1
 
             print(
@@ -731,7 +1032,9 @@ class MarketQX:
                 flush=True
             )
 
-        # Live tick decoding.
+            traceback.print_exc()
+
+        # Live tick rows.
         rows = []
 
         if isinstance(data, list):
@@ -761,6 +1064,7 @@ class MarketQX:
             if callback:
 
                 try:
+
                     callback(
                         asset,
                         ts,
@@ -774,6 +1078,7 @@ class MarketQX:
                         callback(asset, ts, price)
 
                     except Exception as exc:
+
                         print(
                             "TICK CALLBACK ERROR:",
                             repr(exc),
@@ -781,6 +1086,7 @@ class MarketQX:
                         )
 
                 except Exception as exc:
+
                     print(
                         "TICK CALLBACK ERROR:",
                         repr(exc),
@@ -788,15 +1094,28 @@ class MarketQX:
                     )
 
         if self.verbose and accepted:
+
             print(
                 "DECODED TICKS:",
                 accepted,
                 flush=True
             )
 
+    # =====================================================
+    # SUBSCRIPTIONS
+    # =====================================================
+
     def follow(self, asset, period=60):
 
         asset = str(asset)
+
+        print(
+            "MARKETQX FOLLOW:",
+            asset,
+            "period=",
+            period,
+            flush=True
+        )
 
         self.send(
             '42["instruments/follow",'
@@ -815,6 +1134,10 @@ class MarketQX:
 
         self.send('42["tick"]')
 
+    # =====================================================
+    # HISTORY REQUEST
+    # =====================================================
+
     def load_history(self, asset, period=60, offset=0):
 
         asset = str(asset)
@@ -827,23 +1150,96 @@ class MarketQX:
             "time": int(time.time())
         }
 
-        self.send(
-            '42["history/load",'
-            + json.dumps(request)
-            + "]"
+        print(
+            "HISTORY REQUEST SENT:",
+            asset,
+            "period=",
+            period,
+            "offset=",
+            offset,
+            flush=True
         )
 
-        self.send(
-            '42["chart_notification/get",'
-            + json.dumps({
+        try:
+
+            sent = self.send(
+                '42["history/load",'
+                + json.dumps(request)
+                + "]"
+            )
+
+            if not sent:
+                raise RuntimeError("WebSocket is not connected")
+
+            self.history_requests += 1
+            self._requested_assets.add(asset)
+
+            self._last_history_request[asset] = time.time()
+
+            print(
+                "HISTORY LOAD EVENT SENT:",
+                asset,
+                flush=True
+            )
+
+            chart_request = {
                 "asset": asset,
                 "version": "1.0.0"
-            })
-            + "]"
-        )
+            }
+
+            self.send(
+                '42["chart_notification/get",'
+                + json.dumps(chart_request)
+                + "]"
+            )
+
+            print(
+                "CHART NOTIFICATION REQUEST SENT:",
+                asset,
+                flush=True
+            )
+
+        except Exception as exc:
+
+            self.history_errors += 1
+
+            print(
+                "HISTORY REQUEST ERROR:",
+                asset,
+                repr(exc),
+                flush=True
+            )
+
+    # =====================================================
 
     def on_tick(self, callback):
         self._tick_cb = callback
+
+    # -----------------------------------------------------
+
+    def status(self):
+
+        with self._history_lock:
+
+            history_assets = len(self.history)
+
+            history_rows = sum(
+                len(rows)
+                for rows in self.history.values()
+            )
+
+        return {
+            "connected": self.connected,
+            "instruments": len(self.instruments),
+            "history_requests": self.history_requests,
+            "history_responses": self.history_responses,
+            "history_rows": history_rows,
+            "history_assets": history_assets,
+            "history_errors": self.history_errors,
+            "requested_assets": len(self._requested_assets)
+        }
+
+    # -----------------------------------------------------
 
     def close(self):
 
@@ -851,11 +1247,17 @@ class MarketQX:
         self.connected = False
 
         try:
+
             if self._ws is not None:
                 self._ws.close()
+
         except Exception:
             pass
 
+
+# =========================================================
+# STANDALONE TEST
+# =========================================================
 
 def main():
 
@@ -873,7 +1275,9 @@ def main():
         else 60
     )
 
-    qx = MarketQX(verbose=True).connect(
+    qx = MarketQX(
+        verbose=True
+    ).connect(
         wait_instruments=75
     )
 
@@ -886,12 +1290,15 @@ def main():
     if qx.instruments and asset not in qx.instruments:
 
         otc = [
-            name for name in qx.instruments
+            name
+            for name in qx.instruments
             if "otc" in name.lower()
         ]
 
-        asset = otc[0] if otc else next(
-            iter(qx.instruments)
+        asset = (
+            otc[0]
+            if otc
+            else next(iter(qx.instruments))
         )
 
     builder = CandleBuilder(period)
@@ -924,6 +1331,8 @@ def main():
                 builder.forming or "WAITING",
                 "HISTORY:",
                 len(qx.history.get(asset, [])),
+                "STATUS:",
+                qx.status(),
                 flush=True
             )
 
