@@ -4,7 +4,7 @@
 """
 QUOTEX 100 AI ULTRA
 30 Scanner + 70 Confirmation
-M1 OTC Live Signal Dashboard
+M1 OTC Signal Dashboard
 Signal only. No auto trading.
 """
 
@@ -23,27 +23,14 @@ from urllib.parse import urlparse
 import candle_store
 import scan as scanner
 
-
-# =========================================================
-# CONFIG
-# =========================================================
-
 HOST = "0.0.0.0"
 PORT = int(os.getenv("PORT", "10000"))
-
 PERIOD = 60
 SCAN_INTERVAL = 5
 FEED_RETRY = 15
-
 DB_PATH = os.getenv("CANDLE_DB", "data/candles.db")
 
 ENGINE_NAME = "30+70 ADAPTIVE CONSENSUS"
-
-MAX_HISTORY = 150
-
-# =========================================================
-# GLOBAL STATE
-# =========================================================
 
 lock = threading.RLock()
 scan_lock = threading.Lock()
@@ -51,43 +38,29 @@ scan_lock = threading.Lock()
 feed = None
 store = None
 
+history = deque(maxlen=150)
+
 state = {
     "running": True,
     "busy": False,
     "connection": "STARTING",
     "timeframe": "M1",
     "engine": ENGINE_NAME,
-
     "sensor_count": 100,
     "scanner_count": 30,
     "confirmation_count": 70,
-
     "pairs": 0,
     "assets": [],
-
     "ticks": 0,
     "candles": 0,
-
-    "signal_count": 0,
     "signals": [],
     "results": [],
-
-    "scan_meta": {},
+    "signal_count": 0,
     "last_scan": 0,
-
-    "error": "",
-    "message": (
-        "Technical scores are not win probabilities. "
-        "Signal only. No auto trading."
-    )
+    "scan_meta": {},
+    "error": ""
 }
 
-history = deque(maxlen=MAX_HISTORY)
-
-
-# =========================================================
-# HELPERS
-# =========================================================
 
 def safe_int(value, default=0):
     try:
@@ -103,25 +76,30 @@ def safe_float(value, default=0.0):
         return default
 
 
-def get_feed_status():
-    global feed
+def direction_of(value):
+    value = str(value or "").upper().strip()
 
+    if value in ("UP", "CALL", "BUY", "BULLISH"):
+        return "UP"
+
+    if value in ("DOWN", "PUT", "SELL", "BEARISH"):
+        return "DOWN"
+
+    return ""
+
+
+def get_feed_status():
     if feed is None:
         return {}
 
     try:
         result = feed.status()
-        if isinstance(result, dict):
-            return result
+        return result if isinstance(result, dict) else {}
     except Exception:
-        pass
-
-    return {}
+        return {}
 
 
 def update_feed_state():
-    global feed
-
     info = get_feed_status()
 
     connected = info.get(
@@ -129,23 +107,17 @@ def update_feed_state():
         info.get("connection", False)
     )
 
-    assets = (
-        info.get("assets")
-        or info.get("pairs")
-        or []
-    )
+    assets = info.get("assets") or info.get("pairs") or []
 
     if not isinstance(assets, list):
         assets = []
 
     ticks = safe_int(
-        info.get("ticks",
-        info.get("database_ticks", 0))
+        info.get("ticks", info.get("database_ticks", 0))
     )
 
     candles = safe_int(
-        info.get("candles",
-        info.get("database_candles", 0))
+        info.get("candles", info.get("database_candles", 0))
     )
 
     with lock:
@@ -169,37 +141,29 @@ def extract_results(report):
         return report
 
     if isinstance(report, dict):
-        results = report.get("results", [])
-        if isinstance(results, list):
-            return results
+        result = report.get("results", [])
+        return result if isinstance(result, list) else []
 
     return []
-
-
-def is_direction(value):
-    value = str(value or "").upper().strip()
-
-    if value in ("UP", "CALL", "BUY", "BULLISH"):
-        return "UP"
-
-    if value in ("DOWN", "PUT", "SELL", "BEARISH"):
-        return "DOWN"
-
-    return ""
 
 
 def normalize_result(item):
     if not isinstance(item, dict):
         return None
 
+    result = dict(item)
+
     direction = (
-        is_direction(item.get("signal"))
-        or is_direction(item.get("direction"))
-        or is_direction(item.get("type"))
-        or is_direction(item.get("action"))
+        direction_of(item.get("signal"))
+        or direction_of(item.get("direction"))
+        or direction_of(item.get("type"))
+        or direction_of(item.get("action"))
     )
 
-    result = dict(item)
+    bias = (
+        direction_of(item.get("bias"))
+        or direction_of(item.get("preview"))
+    )
 
     result["pair"] = (
         item.get("pair")
@@ -209,45 +173,20 @@ def normalize_result(item):
     )
 
     result["direction"] = direction or "WAIT"
-
+    result["bias"] = bias
     result["confidence"] = safe_float(
         item.get("confidence", item.get("score", 0))
     )
-
     result["agreement"] = safe_float(
         item.get("agreement", item.get("consensus", 0))
     )
 
+    result["status"] = str(
+        item.get("status", "WAIT")
+    ).upper()
+
     return result
 
-
-def confirmed_signals(results):
-    output = []
-
-    for item in results:
-        if not isinstance(item, dict):
-            continue
-
-        direction = is_direction(
-            item.get("direction")
-            or item.get("signal")
-            or item.get("type")
-            or item.get("action")
-        )
-
-        status = str(item.get("status", "")).upper()
-
-        if direction and status not in ("WAIT", "PREVIEW", "NEUTRAL"):
-            normalized = normalize_result(item)
-            if normalized:
-                output.append(normalized)
-
-    return output
-
-
-# =========================================================
-# FEED STARTUP
-# =========================================================
 
 def start_feed():
     global feed, store
@@ -258,7 +197,10 @@ def start_feed():
                 state["connection"] = "STARTING"
                 state["error"] = ""
 
-            os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+            os.makedirs(
+                os.path.dirname(DB_PATH) or ".",
+                exist_ok=True
+            )
 
             store = candle_store.CandleStore(path=DB_PATH)
 
@@ -270,17 +212,18 @@ def start_feed():
                 verbose=True
             )
 
-            # MultiFeed manages its own feed worker.
-            # Do not start a second websocket connection here.
+            print("MULTIFEED STARTED", flush=True)
 
             while True:
                 update_feed_state()
                 time.sleep(3)
 
         except Exception as exc:
-            error_text = traceback.format_exc()
-
-            print("MULTIFEED START ERROR:", error_text, flush=True)
+            print(
+                "FEED ERROR:",
+                traceback.format_exc(),
+                flush=True
+            )
 
             with lock:
                 state["connection"] = "ERROR"
@@ -289,13 +232,7 @@ def start_feed():
             time.sleep(FEED_RETRY)
 
 
-# =========================================================
-# SCANNER
-# =========================================================
-
 def run_scan():
-    global feed
-
     if not scan_lock.acquire(blocking=False):
         return False
 
@@ -307,24 +244,16 @@ def run_scan():
         update_feed_state()
 
         if feed is None:
-            with lock:
-                state["error"] = "Feed is not initialized"
+            state["error"] = "Feed is not initialized"
             return False
 
         info = get_feed_status()
-
-        assets = (
-            info.get("assets")
-            or state.get("assets")
-            or []
-        )
+        assets = info.get("assets") or state.get("assets") or []
 
         if not assets:
-            with lock:
-                state["error"] = "No OTC pairs available"
+            state["error"] = "No OTC pairs available"
             return False
 
-        # Run the supplied 30+70 scanner.
         report = scanner.scan_all(
             assets=assets,
             feed=feed,
@@ -334,24 +263,34 @@ def run_scan():
             period=PERIOD
         )
 
-        results = extract_results(report)
+        raw_results = extract_results(report)
 
-        normalized = []
+        results = []
+        signals = []
 
-        for item in results:
-            value = normalize_result(item)
-            if value:
-                normalized.append(value)
+        for item in raw_results:
+            normalized = normalize_result(item)
 
-        signals = confirmed_signals(normalized)
+            if not normalized:
+                continue
+
+            results.append(normalized)
+
+            # Only genuinely confirmed signals enter this list.
+            if (
+                normalized["direction"] in ("UP", "DOWN")
+                and normalized["status"] not in (
+                    "WAIT", "PREVIEW", "NEUTRAL"
+                )
+            ):
+                signals.append(normalized)
 
         scan_meta = {}
-
         if isinstance(report, dict):
             scan_meta = report.get("scan_meta", {})
 
         with lock:
-            state["results"] = normalized
+            state["results"] = results
             state["signals"] = signals
             state["signal_count"] = len(signals)
             state["scan_meta"] = (
@@ -362,26 +301,24 @@ def run_scan():
             for item in signals:
                 history.appendleft({
                     "time": time.strftime("%H:%M:%S"),
-                    "pair": item.get("pair"),
-                    "direction": item.get("direction"),
-                    "confidence": item.get("confidence"),
-                    "agreement": item.get("agreement")
+                    "pair": item["pair"],
+                    "direction": item["direction"],
+                    "confidence": item["confidence"],
+                    "agreement": item["agreement"]
                 })
 
         print(
             "SCAN COMPLETE:",
             "pairs=", len(assets),
-            "results=", len(normalized),
-            "signals=", len(signals),
+            "results=", len(results),
+            "confirmed=", len(signals),
             flush=True
         )
 
         return True
 
     except Exception as exc:
-        error_text = traceback.format_exc()
-
-        print("SCAN ERROR:", error_text, flush=True)
+        print("SCAN ERROR:", traceback.format_exc(), flush=True)
 
         with lock:
             state["error"] = str(exc)
@@ -401,14 +338,10 @@ def scanner_worker():
             if feed is not None:
                 run_scan()
         except Exception:
-            print("SCANNER WORKER ERROR:", traceback.format_exc(), flush=True)
+            print(traceback.format_exc(), flush=True)
 
         time.sleep(SCAN_INTERVAL)
 
-
-# =========================================================
-# API STATE
-# =========================================================
 
 def get_state():
     update_feed_state()
@@ -416,408 +349,235 @@ def get_state():
     with lock:
         result = dict(state)
         result["assets"] = list(state["assets"])
-        result["signals"] = list(state["signals"])
         result["results"] = list(state["results"])
+        result["signals"] = list(state["signals"])
         result["scan_meta"] = dict(state["scan_meta"])
         result["history"] = list(history)
 
     return result
 
 
-# =========================================================
-# DASHBOARD HTML
-# =========================================================
-
 HTML = r"""
 <!DOCTYPE html>
-<html lang="en">
+<html>
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>QUOTEX 100 AI ULTRA</title>
-
 <style>
 *{box-sizing:border-box}
-body{
-    margin:0;
-    background:#080d18;
-    color:#f1f5f9;
-    font-family:Arial,sans-serif;
-}
-header{
-    padding:18px 12px;
-    text-align:center;
-    background:#101a2c;
-    border-bottom:1px solid #26354c;
-}
-h1{font-size:23px;margin:0;color:#38bdf8}
+body{margin:0;background:#080d18;color:#f1f5f9;font-family:Arial}
+header{text-align:center;padding:18px;background:#101a2c}
+h1{font-size:23px;color:#38bdf8;margin:0}
 .sub{font-size:12px;color:#94a3b8;margin-top:7px}
-.container{max-width:950px;margin:auto;padding:12px}
-.grid{
-    display:grid;
-    grid-template-columns:repeat(2,1fr);
-    gap:9px;
-}
-.card{
-    background:#111c2e;
-    border:1px solid #26354c;
-    border-radius:12px;
-    padding:13px;
-}
+.container{max-width:900px;margin:auto;padding:12px}
+.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:9px}
+.card{background:#111c2e;border:1px solid #26354c;border-radius:12px;padding:13px}
 .label{font-size:11px;color:#94a3b8}
 .value{font-size:21px;font-weight:bold;margin-top:7px}
-.status{color:#22c55e}
-.signal{
-    margin-top:14px;
-    min-height:180px;
-    border-radius:16px;
-    border:1px solid #26354c;
-    background:#101a2c;
-    display:flex;
-    flex-direction:column;
-    align-items:center;
-    justify-content:center;
-    padding:15px;
-}
+.signal{margin-top:14px;min-height:190px;border-radius:16px;
+background:#101a2c;border:1px solid #26354c;display:flex;
+flex-direction:column;align-items:center;justify-content:center;padding:15px}
 .signal-title{font-size:13px;color:#94a3b8}
-.signal-value{
-    font-size:58px;
-    font-weight:900;
-    margin:12px 0;
-    color:#facc15;
-}
-.up{color:#22c55e}
-.down{color:#fb7185}
-.wait{color:#facc15}
-button{
-    width:100%;
-    border:0;
-    border-radius:12px;
-    padding:18px;
-    margin-top:13px;
-    background:#0ea5e9;
-    color:white;
-    font-size:19px;
-    font-weight:bold;
-    cursor:pointer;
-}
+.signal-value{font-size:58px;font-weight:900;margin:12px 0}
+.up{color:#22c55e}.down{color:#fb7185}.wait{color:#facc15}
+.preview{font-size:13px;color:#facc15}
+button{width:100%;border:0;border-radius:12px;padding:18px;
+margin-top:13px;background:#0ea5e9;color:white;font-size:19px;
+font-weight:bold}
 button:disabled{opacity:.5}
-.section{margin-top:15px}
-.section h3{font-size:15px;color:#38bdf8}
+.small{font-size:11px;color:#94a3b8;margin-top:6px}
+.section{margin-top:14px}
+h3{font-size:15px;color:#38bdf8}
 table{width:100%;border-collapse:collapse;font-size:12px}
-td,th{
-    padding:10px 6px;
-    text-align:left;
-    border-bottom:1px solid #26354c;
-}
+td,th{padding:10px 6px;text-align:left;border-bottom:1px solid #26354c}
 th{color:#94a3b8}
-.small{font-size:11px;color:#94a3b8}
-.notice{
-    margin-top:14px;
-    padding:12px;
-    border-radius:10px;
-    background:#172338;
-    color:#cbd5e1;
-    font-size:11px;
-    line-height:1.6;
-    text-align:center;
-}
 .error{color:#fb7185;font-size:12px;margin-top:8px}
-@media(max-width:420px){
-    .value{font-size:18px}
-    .signal-value{font-size:50px}
-}
+.notice{margin-top:14px;padding:12px;background:#172338;
+border-radius:10px;color:#cbd5e1;font-size:11px;line-height:1.6;text-align:center}
+@media(max-width:420px){.value{font-size:18px}.signal-value{font-size:50px}}
 </style>
 </head>
-
 <body>
-
 <header>
-    <h1>QUOTEX 100 AI ULTRA</h1>
-    <div class="sub">30 SCANNER + 70 CONFIRMATION • OTC M1</div>
+<h1>QUOTEX 100 AI ULTRA</h1>
+<div class="sub">30 SCANNER + 70 CONFIRMATION • OTC M1</div>
 </header>
 
 <div class="container">
+<div class="grid">
+<div class="card"><div class="label">CONNECTION</div><div class="value" id="connection">LOADING</div></div>
+<div class="card"><div class="label">OTC PAIRS</div><div class="value" id="pairs">0</div></div>
+<div class="card"><div class="label">LIVE TICKS</div><div class="value" id="ticks">0</div></div>
+<div class="card"><div class="label">SAVED CANDLES</div><div class="value" id="candles">0</div></div>
+<div class="card"><div class="label">SCANNER SENSORS</div><div class="value">30</div></div>
+<div class="card"><div class="label">CONFIRMATION SENSORS</div><div class="value">70</div></div>
+</div>
 
-    <div class="grid">
-        <div class="card">
-            <div class="label">CONNECTION</div>
-            <div class="value status" id="connection">LOADING</div>
-        </div>
+<div class="signal">
+<div class="signal-title" id="signalTitle">LATEST SIGNAL</div>
+<div class="signal-value wait" id="signal">WAIT</div>
+<div id="pair">Waiting for scan...</div>
+<div class="small" id="confidence">Confidence: --</div>
+<div class="small" id="agreement">Agreement: --</div>
+<div class="small" id="scanTime">Last scan: --</div>
+</div>
 
-        <div class="card">
-            <div class="label">OTC PAIRS</div>
-            <div class="value" id="pairs">0</div>
-        </div>
+<button id="startButton" onclick="startScan()">⭐ START / GENERATE SIGNAL</button>
+<div class="small" id="buttonStatus">Press START to scan OTC market</div>
+<div class="error" id="error"></div>
 
-        <div class="card">
-            <div class="label">LIVE TICKS</div>
-            <div class="value" id="ticks">0</div>
-        </div>
+<div class="section card">
+<h3>LIVE SCAN RESULTS</h3>
+<div style="overflow-x:auto">
+<table>
+<thead><tr><th>PAIR</th><th>SIGNAL</th><th>STATUS</th><th>CONFIDENCE</th></tr></thead>
+<tbody id="results"><tr><td colspan="4">Waiting...</td></tr></tbody>
+</table>
+</div>
+</div>
 
-        <div class="card">
-            <div class="label">SAVED CANDLES</div>
-            <div class="value" id="candles">0</div>
-        </div>
+<div class="section card">
+<h3>CONFIRMED SIGNAL HISTORY</h3>
+<div style="overflow-x:auto">
+<table>
+<thead><tr><th>TIME</th><th>PAIR</th><th>DIRECTION</th><th>CONFIDENCE</th></tr></thead>
+<tbody id="history"><tr><td colspan="4">No signals yet</td></tr></tbody>
+</table>
+</div>
+</div>
 
-        <div class="card">
-            <div class="label">SCANNER SENSORS</div>
-            <div class="value">30</div>
-        </div>
-
-        <div class="card">
-            <div class="label">CONFIRMATION SENSORS</div>
-            <div class="value">70</div>
-        </div>
-    </div>
-
-    <div class="signal">
-        <div class="signal-title">LATEST CONFIRMED SIGNAL</div>
-        <div class="signal-value wait" id="signal">WAIT</div>
-        <div id="pair">Waiting for scan...</div>
-        <div class="small" id="confidence">Confidence: --</div>
-        <div class="small" id="agreement">Agreement: --</div>
-        <div class="small" id="scanTime">Last scan: --</div>
-    </div>
-
-    <button id="startButton" onclick="startScan()">
-        ⭐ START / GENERATE SIGNAL
-    </button>
-
-    <div class="small" id="buttonStatus" style="text-align:center;margin-top:8px">
-        Press START to scan the OTC market
-    </div>
-
-    <div class="error" id="error"></div>
-
-    <div class="section card">
-        <h3>LIVE SCAN RESULTS</h3>
-        <div style="overflow-x:auto">
-        <table>
-            <thead>
-                <tr>
-                    <th>PAIR</th>
-                    <th>SIGNAL</th>
-                    <th>CONFIDENCE</th>
-                    <th>AGREEMENT</th>
-                </tr>
-            </thead>
-            <tbody id="results">
-                <tr><td colspan="4">Waiting for scanner...</td></tr>
-            </tbody>
-        </table>
-        </div>
-    </div>
-
-    <div class="section card">
-        <h3>SIGNAL HISTORY</h3>
-        <div style="overflow-x:auto">
-        <table>
-            <thead>
-                <tr>
-                    <th>TIME</th>
-                    <th>PAIR</th>
-                    <th>DIRECTION</th>
-                    <th>CONFIDENCE</th>
-                </tr>
-            </thead>
-            <tbody id="history">
-                <tr><td colspan="4">No signals yet</td></tr>
-            </tbody>
-        </table>
-        </div>
-    </div>
-
-    <div class="notice">
-        ENGINE: 30+70 ADAPTIVE CONSENSUS<br>
-        TIMEFRAME: M1 • OTC MARKET<br>
-        SIGNAL ONLY • NO AUTO TRADING<br>
-        Technical confidence is not a guaranteed win rate or profit.
-    </div>
-
+<div class="notice">
+ENGINE: 30+70 ADAPTIVE CONSENSUS<br>
+TIMEFRAME: M1 • OTC MARKET<br>
+SIGNAL ONLY • NO AUTO TRADING<br>
+PREVIEW is preliminary. Confidence is not a guaranteed win rate.
+</div>
 </div>
 
 <script>
-let scanning = false;
+let scanning=false;
 
-function number(v){
-    return Number(v || 0).toLocaleString();
+function esc(v){
+ return String(v??"").replace(/[&<>"']/g,c=>({
+ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
+ }[c]));
 }
-
-function percent(v){
-    let n = Number(v || 0);
-    if(n <= 1) n *= 100;
-    return n.toFixed(1) + "%";
+function pct(v){
+ let n=Number(v||0);
+ if(n<=1)n*=100;
+ return n.toFixed(1)+"%";
 }
-
-function escapeHtml(value){
-    return String(value ?? "").replace(/[&<>"']/g, c => ({
-        "&":"&amp;",
-        "<":"&lt;",
-        ">":"&gt;",
-        '"':"&quot;",
-        "'":"&#39;"
-    }[c]));
-}
-
 function renderRows(items){
-    if(!items || !items.length){
-        return '<tr><td colspan="4">No scan results yet</td></tr>';
-    }
-
-    return items.slice(0,60).map(x => {
-        let direction = String(
-            x.direction || x.signal || x.type || "WAIT"
-        ).toUpperCase();
-
-        let cls = direction === "UP" ? "up" :
-                  direction === "DOWN" ? "down" : "wait";
-
-        return `<tr>
-            <td>${escapeHtml(x.pair || x.asset || "UNKNOWN")}</td>
-            <td class="${cls}">${escapeHtml(direction)}</td>
-            <td>${percent(x.confidence)}</td>
-            <td>${percent(x.agreement)}</td>
-        </tr>`;
-    }).join("");
+ if(!items.length)return '<tr><td colspan="4">No results</td></tr>';
+ return items.slice(0,60).map(x=>{
+  let d=x.direction==="WAIT"?(x.bias||"WAIT"):x.direction;
+  let cls=d==="UP"?"up":d==="DOWN"?"down":"wait";
+  let status=x.direction==="WAIT"&&x.bias?"PREVIEW":x.status;
+  return `<tr><td>${esc(x.pair)}</td>
+  <td class="${cls}">${esc(d)}</td>
+  <td>${esc(status)}</td>
+  <td>${pct(x.confidence)}</td></tr>`;
+ }).join("");
 }
-
 function renderHistory(items){
-    if(!items || !items.length){
-        return '<tr><td colspan="4">No confirmed signals yet</td></tr>';
-    }
-
-    return items.slice(0,30).map(x => {
-        let direction = String(x.direction || "").toUpperCase();
-        let cls = direction === "UP" ? "up" : "down";
-
-        return `<tr>
-            <td>${escapeHtml(x.time)}</td>
-            <td>${escapeHtml(x.pair)}</td>
-            <td class="${cls}">${escapeHtml(direction)}</td>
-            <td>${percent(x.confidence)}</td>
-        </tr>`;
-    }).join("");
+ if(!items.length)return '<tr><td colspan="4">No confirmed signals yet</td></tr>';
+ return items.slice(0,30).map(x=>{
+  let cls=x.direction==="UP"?"up":"down";
+  return `<tr><td>${esc(x.time)}</td><td>${esc(x.pair)}</td>
+  <td class="${cls}">${esc(x.direction)}</td>
+  <td>${pct(x.confidence)}</td></tr>`;
+ }).join("");
 }
-
 async function refresh(){
-    try{
-        const response = await fetch("/api/state", {cache:"no-store"});
-        const data = await response.json();
+ try{
+  const r=await fetch("/api/state",{cache:"no-store"});
+  const d=await r.json();
 
-        document.getElementById("connection").textContent =
-            data.connection || "UNKNOWN";
+  document.getElementById("connection").textContent=d.connection||"UNKNOWN";
+  document.getElementById("pairs").textContent=d.pairs||0;
+  document.getElementById("ticks").textContent=d.ticks||0;
+  document.getElementById("candles").textContent=d.candles||0;
 
-        document.getElementById("pairs").textContent =
-            number(data.pairs);
+  const confirmed=d.signals||[];
+  const results=d.results||[];
+  let latest=confirmed.length?confirmed[0]:null;
+  let preview=null;
 
-        document.getElementById("ticks").textContent =
-            number(data.ticks);
+  if(!latest){
+   preview=results.find(x=>
+    x.bias==="UP"||x.bias==="DOWN"
+   );
+  }
 
-        document.getElementById("candles").textContent =
-            number(data.candles);
+  const shown=latest||preview;
+  const el=document.getElementById("signal");
 
-        const signals = data.signals || [];
-        const latest = signals.length ? signals[0] : null;
+  if(shown){
+   let direction=latest?latest.direction:shown.bias;
+   el.textContent=direction;
+   el.className="signal-value "+(direction==="UP"?"up":"down");
+   document.getElementById("signalTitle").textContent=
+    latest?"LATEST CONFIRMED SIGNAL":"PREVIEW ONLY — NOT CONFIRMED";
+   document.getElementById("pair").textContent=shown.pair||"";
+   document.getElementById("confidence").textContent=
+    "Confidence: "+pct(shown.confidence);
+   document.getElementById("agreement").textContent=
+    "Agreement: "+pct(shown.agreement);
+  }else{
+   el.textContent="WAIT";
+   el.className="signal-value wait";
+   document.getElementById("signalTitle").textContent="NO DIRECTIONAL SIGNAL";
+   document.getElementById("pair").textContent="Waiting for market data";
+   document.getElementById("confidence").textContent="Confidence: --";
+   document.getElementById("agreement").textContent="Agreement: --";
+  }
 
-        const signalElement = document.getElementById("signal");
+  document.getElementById("scanTime").textContent=d.last_scan?
+   "Last scan: "+new Date(d.last_scan*1000).toLocaleTimeString():
+   "Last scan: --";
 
-        if(latest){
-            const direction = String(latest.direction || "WAIT").toUpperCase();
+  document.getElementById("results").innerHTML=renderRows(results);
+  document.getElementById("history").innerHTML=renderHistory(d.history||[]);
+  document.getElementById("error").textContent=d.error||"";
 
-            signalElement.textContent = direction;
-            signalElement.className = "signal-value " +
-                (direction === "UP" ? "up" : "down");
-
-            document.getElementById("pair").textContent =
-                latest.pair || "";
-
-            document.getElementById("confidence").textContent =
-                "Confidence: " + percent(latest.confidence);
-
-            document.getElementById("agreement").textContent =
-                "Agreement: " + percent(latest.agreement);
-        }else{
-            signalElement.textContent = "WAIT";
-            signalElement.className = "signal-value wait";
-            document.getElementById("pair").textContent =
-                "No confirmed signal";
-            document.getElementById("confidence").textContent =
-                "Confidence: --";
-            document.getElementById("agreement").textContent =
-                "Agreement: --";
-        }
-
-        document.getElementById("scanTime").textContent =
-            data.last_scan ?
-            "Last scan: " + new Date(data.last_scan * 1000).toLocaleTimeString() :
-            "Last scan: --";
-
-        document.getElementById("results").innerHTML =
-            renderRows(data.results || []);
-
-        document.getElementById("history").innerHTML =
-            renderHistory(data.history || []);
-
-        document.getElementById("error").textContent =
-            data.error || "";
-
-        if(data.busy){
-            document.getElementById("buttonStatus").textContent =
-                "Scanner is analyzing...";
-        }else if(data.last_scan){
-            document.getElementById("buttonStatus").textContent =
-                "Scanner ready";
-        }
-
-    }catch(e){
-        document.getElementById("connection").textContent = "OFFLINE";
-    }
+  if(d.busy){
+   document.getElementById("buttonStatus").textContent="Analyzing market...";
+  }else if(d.last_scan){
+   document.getElementById("buttonStatus").textContent="Scanner ready";
+  }
+ }catch(e){
+  document.getElementById("connection").textContent="OFFLINE";
+ }
 }
-
 async function startScan(){
-    if(scanning) return;
-
-    scanning = true;
-
-    const button = document.getElementById("startButton");
-    button.disabled = true;
-    button.textContent = "SCANNING...";
-
-    document.getElementById("buttonStatus").textContent =
-        "30 scanner + 70 confirmation sensors working...";
-
-    try{
-        await fetch("/api/scan", {
-            method:"POST",
-            cache:"no-store"
-        });
-
-        await refresh();
-
-    }catch(e){
-        document.getElementById("error").textContent =
-            "Scan request failed: " + e.message;
-    }finally{
-        scanning = false;
-        button.disabled = false;
-        button.textContent = "⭐ START / GENERATE SIGNAL";
-        await refresh();
-    }
+ if(scanning)return;
+ scanning=true;
+ const b=document.getElementById("startButton");
+ b.disabled=true;
+ b.textContent="SCANNING...";
+ document.getElementById("buttonStatus").textContent="30+70 sensors scanning...";
+ try{
+  const r=await fetch("/api/scan",{method:"POST",cache:"no-store"});
+  const d=await r.json();
+  if(!d.ok)document.getElementById("error").textContent=
+   d.state?.error||"Scan could not complete";
+ }catch(e){
+  document.getElementById("error").textContent=e.message;
+ }finally{
+  scanning=false;
+  b.disabled=false;
+  b.textContent="⭐ START / GENERATE SIGNAL";
+  await refresh();
+ }
 }
-
-setInterval(refresh, 2000);
+setInterval(refresh,2000);
 refresh();
 </script>
-
 </body>
 </html>
 """
 
-
-# =========================================================
-# HTTP SERVER
-# =========================================================
 
 class DashboardHandler(BaseHTTPRequestHandler):
 
@@ -829,17 +589,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
         ).encode("utf-8")
 
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def send_html(self):
-        body = HTML.encode("utf-8")
-
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header(
+            "Content-Type",
+            "application/json; charset=utf-8"
+        )
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -849,7 +602,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
 
         if path == "/":
-            self.send_html()
+            body = HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
             return
 
         if path == "/api/state":
@@ -857,10 +616,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self.send_json({
-                "ok": True,
-                "service": "QUOTEX 100 AI ULTRA"
-            })
+            self.send_json({"ok": True, "service": ENGINE_NAME})
             return
 
         if path == "/api/catalog":
@@ -871,9 +627,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/journal":
-            self.send_json({
-                "history": list(history)
-            })
+            self.send_json({"history": list(history)})
             return
 
         self.send_json({"error": "Not found"}, 404)
@@ -881,47 +635,27 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
 
-        if path == "/api/scan":
+        if path in ("/api/scan", "/api/analyze"):
             success = run_scan()
-
             self.send_json({
                 "ok": success,
                 "state": get_state()
             })
-
-            return
-
-        if path == "/api/analyze":
-            success = run_scan()
-
-            self.send_json({
-                "ok": success,
-                "state": get_state()
-            })
-
             return
 
         self.send_json({"error": "Not found"}, 404)
 
-    def log_message(self, format, *args):
-        print(
-            "HTTP:",
-            format % args,
-            flush=True
-        )
+    def log_message(self, fmt, *args):
+        print("HTTP:", fmt % args, flush=True)
 
-
-# =========================================================
-# MAIN
-# =========================================================
 
 def main():
-    print("=" * 55, flush=True)
+    print("=" * 50, flush=True)
     print("QUOTEX 100 AI ULTRA STARTING", flush=True)
     print("ENGINE:", ENGINE_NAME, flush=True)
     print("TIMEFRAME: M1", flush=True)
     print("PORT:", PORT, flush=True)
-    print("=" * 55, flush=True)
+    print("=" * 50, flush=True)
 
     threading.Thread(
         target=start_feed,
@@ -935,17 +669,8 @@ def main():
         name="Signal-Scanner"
     ).start()
 
-    server = ThreadingHTTPServer(
-        (HOST, PORT),
-        DashboardHandler
-    )
-
-    print(
-        "DASHBOARD STARTED ON PORT",
-        PORT,
-        flush=True
-    )
-
+    server = ThreadingHTTPServer((HOST, PORT), DashboardHandler)
+    print("DASHBOARD STARTED ON PORT", PORT, flush=True)
     server.serve_forever()
 
 
