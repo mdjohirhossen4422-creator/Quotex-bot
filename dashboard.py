@@ -2,9 +2,13 @@
 # -*- coding: utf-8 -*-
 
 """
-QX QUANT - USD/BDT OTC M1 SIGNAL DASHBOARD
+QX QUANT - DUAL OTC M1 SIGNAL DASHBOARD
+USD/BDT OTC + AUD/CHF OTC
 30 Scanner + 70 Confirmation
-Signal only. No broker login. No auto trading.
+
+Signal only.
+No broker login.
+No auto trading.
 """
 
 import os
@@ -12,1131 +16,751 @@ import json
 import time
 import threading
 import traceback
+from datetime import datetime, timezone
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-import candle_store
+from candle_store import CandleStore, MultiFeed
 import scan as scanner
 
 
-# ==================================================
-# CONFIG
-# ==================================================
+# ================= CONFIG =================
 
 HOST = "0.0.0.0"
 PORT = int(os.getenv("PORT", "10000"))
+
 PERIOD = 60
-DB_PATH = os.getenv("CANDLE_DB", "data/candles.db")
 SCAN_INTERVAL = 5
 FEED_RETRY = 12
 
-ENGINE = "30+70 ADAPTIVE CONSENSUS"
-history = deque(maxlen=100)
+DB_PATH = os.getenv("CANDLE_DB", "data/candles.db")
+
+REQUESTED = {
+    "USDBDT": "USD/BDT OTC",
+    "AUDCHF": "AUD/CHF OTC",
+}
+
+# ==========================================
+
 
 lock = threading.RLock()
-scan_lock = threading.Lock()
+stop_event = threading.Event()
 
-store = None
 feed = None
-
-scanner_enabled = False
-scan_thread_running = False
+store = None
 
 state = {
-    "running": False,
+    "running": True,
     "busy": False,
     "connection": "STARTING",
-    "engine": ENGINE,
+    "engine": "30 SCANNER + 70 CONFIRMATION",
     "timeframe": "M1",
     "sensor_count": 100,
     "scanner_count": 30,
     "confirmation_count": 70,
-    "selected_pair": "USD/BDT OTC",
+
     "pairs": 0,
     "assets": [],
+    "pair_status": {},
+
     "ticks": 0,
     "candles": 0,
-    "signal": "WAIT",
+    "scanned": 0,
+
+    "signal": None,
     "signals": [],
-    "previews": [],
     "results": [],
-    "signal_count": 0,
-    "preview_count": 0,
-    "ready": 0,
-    "waiting": 0,
-    "confidence": 0,
-    "last_scan": 0,
-    "error": "",
-    "message": "Starting feed...",
-    "scan_meta": {}
+    "history": deque(maxlen=100),
+
+    "last_scan": None,
+    "last_error": "",
+    "message": "Waiting for OTC feed",
 }
 
 
-# ==================================================
-# PAIR FILTER
-# ==================================================
+# ================= HELPERS =================
 
-def find_usdbdt_otc(assets):
+def now_text():
+    return datetime.now(timezone.utc).astimezone().strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
+
+def normalize_symbol(value):
+    return "".join(
+        char for char in str(value).upper()
+        if char.isalnum()
+    )
+
+
+def get_feed_assets(current_feed):
     """
-    Match only a real USD/BDT OTC symbol received
-    from MarketQX. Never invent a symbol.
+    Read the instrument list exposed by MultiFeed.
     """
+    if current_feed is None:
+        return []
+
+    candidates = [
+        getattr(current_feed, "assets", None),
+        getattr(current_feed, "instruments", None),
+        getattr(current_feed, "symbols", None),
+    ]
+
+    for candidate in candidates:
+        if isinstance(candidate, dict):
+            return list(candidate.keys())
+
+        if isinstance(candidate, (list, tuple, set)):
+            return list(candidate)
+
+    if store is not None:
+        for name in ("assets", "instruments", "symbols"):
+            value = getattr(store, name, None)
+
+            if isinstance(value, dict):
+                return list(value.keys())
+
+            if isinstance(value, (list, tuple, set)):
+                return list(value)
+
+    return []
+
+
+def find_requested_otc(assets):
+    found = {}
 
     for asset in assets or []:
-        raw = str(asset).strip().upper()
-        compact = "".join(
-            ch for ch in raw if ch.isalnum()
-        )
+        normalized = normalize_symbol(asset)
 
-        if (
-            compact.startswith("USDBDT")
-            and compact.endswith("OTC")
-        ):
-            return str(asset)
+        if not normalized.endswith("OTC"):
+            continue
 
-    return None
+        for prefix in REQUESTED:
+            if normalized.startswith(prefix):
+                found[prefix] = str(asset)
+
+    return found
 
 
-# ==================================================
-# FEED STATUS
-# ==================================================
-
-def feed_status():
-    current = feed
-
-    if current is None:
-        return {}
-
+def safe_number(value, default=0):
     try:
-        result = current.status()
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
-        if isinstance(result, dict):
-            return result
 
-    except Exception as exc:
-        return {
-            "connection": "ERROR",
-            "error": str(exc)
-        }
+def get_count(obj, names):
+    for name in names:
+        value = getattr(obj, name, None)
 
-    return {}
+        if value is not None:
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                pass
+
+    return 0
 
 
 def update_status():
-    info = feed_status()
-
-    market_assets = info.get("assets") or []
-    if not isinstance(market_assets, list):
-        market_assets = []
-
-    selected = find_usdbdt_otc(market_assets)
-
-    connection = str(
-        info.get("connection", "STARTING")
-    ).upper()
-
-    connected = bool(info.get("connected", False))
+    global feed
 
     with lock:
-        state["connection"] = (
-            "CONNECTED" if connected
-            else connection
-        )
+        current_feed = feed
 
-        state["ticks"] = int(
-            info.get(
-                "database_ticks",
-                info.get("ticks", 0)
-            ) or 0
-        )
+    if current_feed is None:
+        return
 
-        state["candles"] = int(
-            info.get(
-                "database_candles",
-                info.get("candles", 0)
-            ) or 0
-        )
+    assets = get_feed_assets(current_feed)
+    found = find_requested_otc(assets)
 
-        state["assets"] = (
-            [selected] if selected else []
-        )
+    pair_status = {}
 
-        state["pairs"] = 1 if selected else 0
+    for prefix, label in REQUESTED.items():
+        pair_status[label] = {
+            "asset": found.get(prefix),
+            "connected": prefix in found,
+            "signal": "WAIT",
+            "confidence": 0,
+        }
 
-        state["selected_pair"] = (
-            selected
-            if selected
-            else "USD/BDT OTC NOT FOUND"
-        )
+    ticks = get_count(
+        current_feed,
+        ("ticks", "tick_count", "total_ticks")
+    )
 
-        if selected:
+    candles = get_count(
+        current_feed,
+        ("candles", "candle_count", "total_candles")
+    )
+
+    with lock:
+        state["assets"] = list(found.values())
+        state["pairs"] = len(found)
+        state["pair_status"] = pair_status
+        state["ticks"] = ticks
+        state["candles"] = candles
+
+        if len(found) == 2:
+            state["message"] = "Both requested OTC pairs found"
+        elif len(found) == 1:
+            missing = [
+                label
+                for prefix, label in REQUESTED.items()
+                if prefix not in found
+            ]
             state["message"] = (
-                "USD/BDT OTC feed detected"
+                "Waiting for " + ", ".join(missing)
             )
         else:
             state["message"] = (
-                "Waiting for USD/BDT OTC in MarketQX feed"
+                "Requested OTC pairs not found in feed"
             )
 
-        if info.get("error"):
-            state["error"] = str(info["error"])
 
-    return info
+# ================= SIGNAL PARSING =================
+
+def extract_results(report):
+    if isinstance(report, list):
+        return report
+
+    if isinstance(report, dict):
+        for key in ("results", "signals", "data", "items"):
+            value = report.get(key)
+
+            if isinstance(value, list):
+                return value
+
+    return []
 
 
-# ==================================================
-# START MARKET FEED
-# ==================================================
+def result_asset(item):
+    if not isinstance(item, dict):
+        return ""
 
-def start_feed():
-    global store, feed
+    return str(
+        item.get("asset")
+        or item.get("symbol")
+        or item.get("pair")
+        or ""
+    )
+
+
+def result_direction(item):
+    if not isinstance(item, dict):
+        return "WAIT"
+
+    raw = str(
+        item.get("direction")
+        or item.get("signal")
+        or item.get("side")
+        or item.get("type")
+        or "WAIT"
+    ).upper()
+
+    if "UP" in raw or "CALL" in raw:
+        return "UP"
+
+    if "DOWN" in raw or "PUT" in raw:
+        return "DOWN"
+
+    return "WAIT"
+
+
+def result_confidence(item):
+    if not isinstance(item, dict):
+        return 0
+
+    value = safe_number(
+        item.get("confidence", item.get("score", 0))
+    )
+
+    if 0 <= value <= 1:
+        value *= 100
+
+    return round(max(0, min(100, value)), 1)
+
+
+def process_report(report, selected):
+    rows = extract_results(report)
+
+    by_asset = {}
+
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+
+        asset = result_asset(item)
+
+        if asset:
+            by_asset[normalize_symbol(asset)] = item
+
+    output = []
+
+    for prefix, label in REQUESTED.items():
+        asset = selected.get(prefix)
+
+        if not asset:
+            output.append({
+                "pair": label,
+                "asset": None,
+                "signal": "WAIT",
+                "confidence": 0,
+                "status": "PAIR NOT FOUND",
+            })
+            continue
+
+        item = by_asset.get(normalize_symbol(asset))
+
+        if item is None:
+            # Some scanners return one row per asset using
+            # a slightly different symbol representation.
+            for key, value in by_asset.items():
+                if key.startswith(prefix):
+                    item = value
+                    break
+
+        if item is None:
+            output.append({
+                "pair": label,
+                "asset": asset,
+                "signal": "WAIT",
+                "confidence": 0,
+                "status": "WAITING FOR SCAN RESULT",
+            })
+            continue
+
+        direction = result_direction(item)
+
+        output.append({
+            "pair": label,
+            "asset": asset,
+            "signal": direction,
+            "confidence": result_confidence(item),
+            "status": str(
+                item.get("status", "PREVIEW")
+            ).upper(),
+        })
+
+    return output
+
+
+# ================= SCANNER =================
+
+def run_scan():
+    global feed
+
+    with lock:
+        if state["busy"]:
+            return
+
+        current_feed = feed
+        state["busy"] = True
+
+    try:
+        if current_feed is None:
+            raise RuntimeError("Feed is not initialized")
+
+        update_status()
+
+        selected = find_requested_otc(
+            get_feed_assets(current_feed)
+        )
+
+        if not selected:
+            with lock:
+                state["results"] = []
+                state["signals"] = []
+                state["signal"] = None
+                state["message"] = (
+                    "No requested OTC pair found"
+                )
+            return
+
+        assets = list(selected.values())
+
+        report = scanner.scan_all(
+            assets=assets,
+            feed=current_feed,
+            engine="hybrid",
+            top=len(assets),
+            include_neutral=True,
+            period=PERIOD,
+        )
+
+        results = process_report(report, selected)
+
+        actionable = [
+            item for item in results
+            if item["signal"] in ("UP", "DOWN")
+        ]
+
+        main_signal = actionable[0] if actionable else None
+
+        with lock:
+            state["results"] = results
+            state["signals"] = actionable
+            state["signal"] = main_signal
+            state["scanned"] += len(assets)
+            state["last_scan"] = now_text()
+
+            for item in results:
+                label = item["pair"]
+
+                if label in state["pair_status"]:
+                    state["pair_status"][label].update({
+                        "signal": item["signal"],
+                        "confidence": item["confidence"],
+                    })
+
+                if item["signal"] in ("UP", "DOWN"):
+                    state["history"].appendleft({
+                        **item,
+                        "time": now_text(),
+                    })
+
+            if main_signal:
+                state["message"] = (
+                    main_signal["pair"]
+                    + " "
+                    + main_signal["signal"]
+                )
+            else:
+                state["message"] = (
+                    "No confirmed direction yet"
+                )
+
+    except Exception as exc:
+        with lock:
+            state["last_error"] = (
+                str(exc) + "\n" + traceback.format_exc()
+            )
+            state["message"] = "Scan error"
+
+    finally:
+        with lock:
+            state["busy"] = False
+
+
+def scanner_worker():
+    while not stop_event.is_set():
+        try:
+            if state["running"]:
+                run_scan()
+        except Exception:
+            pass
+
+        stop_event.wait(SCAN_INTERVAL)
+
+
+# ================= FEED =================
+
+def feed_worker():
+    global feed, store
 
     os.makedirs(
         os.path.dirname(DB_PATH) or ".",
         exist_ok=True
     )
 
-    try:
-        store = candle_store.CandleStore(
-            path=DB_PATH
-        )
-
-        feed = candle_store.MultiFeed(
-            assets=None,
-            periods=[PERIOD],
-            store=store,
-            wait_instruments=75,
-            verbose=True,
-            retry_seconds=FEED_RETRY
-        )
-
-        print(
-            "MARKETQX FEED STARTED",
-            flush=True
-        )
-
-        while True:
-            try:
-                update_status()
-            except Exception:
-                print(
-                    "STATUS ERROR:",
-                    traceback.format_exc(),
-                    flush=True
-                )
-
-            time.sleep(3)
-
-    except Exception as exc:
-        with lock:
-            state["connection"] = "ERROR"
-            state["error"] = str(exc)
-
-        print(
-            "FEED START ERROR:",
-            traceback.format_exc(),
-            flush=True
-        )
-
-
-# ==================================================
-# SIGNAL SCANNER
-# ==================================================
-
-def run_scan():
-    if not scan_lock.acquire(blocking=False):
-        return False
-
-    try:
-        with lock:
-            state["busy"] = True
-            state["error"] = ""
-
-        info = update_status()
-
-        current_feed = feed
-
-        if current_feed is None:
-            with lock:
-                state["error"] = (
-                    "Market feed is not initialized"
-                )
-            return False
-
-        assets = info.get("assets") or []
-        selected = find_usdbdt_otc(assets)
-
-        if not selected:
-            with lock:
-                state["signal"] = "WAIT"
-                state["signals"] = []
-                state["previews"] = []
-                state["results"] = []
-                state["signal_count"] = 0
-                state["preview_count"] = 0
-                state["ready"] = 0
-                state["waiting"] = 0
-                state["confidence"] = 0
-                state["pairs"] = 0
-                state["assets"] = []
-                state["selected_pair"] = (
-                    "USD/BDT OTC NOT FOUND"
-                )
-                state["error"] = (
-                    "MarketQX does not currently advertise "
-                    "a USD/BDT OTC instrument. "
-                    "No other pair will be scanned."
-                )
-
-            return False
-
-        report = scanner.scan_all(
-            assets=[selected],
-            feed=current_feed,
-            engine="hybrid",
-            top=1,
-            include_neutral=True,
-            period=PERIOD
-        )
-
-        if not isinstance(report, dict):
-            raise RuntimeError(
-                "Scanner returned an invalid response"
-            )
-
-        results = report.get("results") or []
-        signals = report.get("signals") or []
-        previews = report.get("previews") or []
-        meta = report.get("scan_meta") or {}
-
-        if not results:
-            result = {
-                "asset": selected,
-                "pair": selected,
-                "signal": "WAIT",
-                "status": "WAIT",
-                "type": "WAIT",
-                "confidence": 0,
-                "candles": 0,
-                "reason": "Waiting for closed M1 candles"
-            }
-            results = [result]
-
-        first = (
-            signals[0] if signals
-            else previews[0] if previews
-            else results[0]
-        )
-
-        direction = str(
-            first.get("signal", "WAIT")
-        ).upper()
-
-        if direction not in ("UP", "DOWN"):
-            direction = "WAIT"
-
-        confidence = int(
-            first.get("confidence", 0) or 0
-        )
-
-        with lock:
-            state["selected_pair"] = selected
-            state["assets"] = [selected]
-            state["pairs"] = 1
-
-            state["results"] = results
-            state["signals"] = signals
-            state["previews"] = previews
-
-            state["signal"] = direction
-            state["confidence"] = confidence
-
-            state["signal_count"] = len(signals)
-            state["preview_count"] = len(previews)
-
-            state["ready"] = int(
-                meta.get("ready", len(signals)) or 0
-            )
-
-            state["waiting"] = int(
-                meta.get("waiting", 0) or 0
-            )
-
-            state["scan_meta"] = meta
-            state["last_scan"] = time.time()
-
-            state["error"] = ""
-            state["message"] = (
-                first.get("reason", "Scan completed")
-            )
-
-            if direction in ("UP", "DOWN"):
-                history.appendleft({
-                    "time": time.time(),
-                    "pair": selected,
-                    "signal": direction,
-                    "status": first.get(
-                        "status",
-                        first.get("type", "PREVIEW")
-                    ),
-                    "confidence": confidence
-                })
-
-        print(
-            "USD/BDT SCAN:",
-            direction,
-            "CONFIDENCE:",
-            confidence,
-            flush=True
-        )
-
-        return True
-
-    except Exception as exc:
-        with lock:
-            state["error"] = str(exc)
-
-        print(
-            "SCAN ERROR:",
-            traceback.format_exc(),
-            flush=True
-        )
-
-        return False
-
-    finally:
-        with lock:
-            state["busy"] = False
-
-        scan_lock.release()
-
-
-# ==================================================
-# BACKGROUND SCANNER
-# ==================================================
-
-def scanner_worker():
-    global scanner_enabled
-
-    while True:
+    while not stop_event.is_set():
         try:
-            if scanner_enabled and feed is not None:
-                run_scan()
+            with lock:
+                state["connection"] = "CONNECTING"
 
-        except Exception:
-            print(
-                "SCANNER WORKER ERROR:",
-                traceback.format_exc(),
-                flush=True
+            store = CandleStore(DB_PATH)
+
+            new_feed = MultiFeed(
+                assets=None,
+                periods=[PERIOD],
+                store=store,
+                wait_instruments=75,
+                verbose=True,
+                retry_seconds=FEED_RETRY,
             )
 
-        time.sleep(SCAN_INTERVAL)
+            with lock:
+                feed = new_feed
+
+            new_feed.run()
+
+        except Exception as exc:
+            with lock:
+                state["connection"] = "RECONNECTING"
+                state["last_error"] = (
+                    str(exc) + "\n" + traceback.format_exc()
+                )
+
+        stop_event.wait(FEED_RETRY)
 
 
-def start_manual_scan():
-    thread = threading.Thread(
-        target=run_scan,
-        daemon=True,
-        name="USD-BDT-Manual-Scan"
-    )
-    thread.start()
+# ================= API =================
 
-
-# ==================================================
-# API STATE
-# ==================================================
-
-def get_state():
-    update_status()
-
+def snapshot():
     with lock:
         result = dict(state)
 
-        for key in (
-            "assets",
-            "results",
-            "signals",
-            "previews"
-        ):
-            result[key] = list(state[key])
-
-        result["history"] = list(history)
-        result["scan_meta"] = dict(
-            state["scan_meta"]
-        )
-
-        result["running"] = scanner_enabled
+        result["history"] = list(state["history"])
+        result["time"] = now_text()
 
         return result
 
-
-# ==================================================
-# MOBILE DASHBOARD
-# ==================================================
 
 HTML = r"""
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport"
- content="width=device-width, initial-scale=1">
-
-<title>USD/BDT OTC Signal</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>QX QUANT - Dual OTC</title>
 
 <style>
-* {
-    box-sizing: border-box;
+*{box-sizing:border-box}
+body{
+ margin:0;
+ background:#080d18;
+ color:#f4f7ff;
+ font-family:Arial,sans-serif;
 }
-
-body {
-    margin: 0;
-    padding: 14px;
-    background: #07111f;
-    color: #f5f7fb;
-    font-family: Arial, sans-serif;
+header{
+ padding:18px;
+ text-align:center;
+ background:#111a2d;
+ border-bottom:1px solid #293650;
 }
-
-.container {
-    max-width: 650px;
-    margin: auto;
+h1{margin:0;color:#58c7ff;font-size:25px}
+.sub{color:#9aabc5;font-size:12px;margin-top:7px}
+.container{max-width:950px;margin:auto;padding:14px}
+.grid{
+ display:grid;
+ grid-template-columns:repeat(2,minmax(0,1fr));
+ gap:10px;
 }
-
-.header {
-    text-align: center;
-    padding: 12px 4px 18px;
+.card{
+ background:#121c30;
+ border:1px solid #293956;
+ border-radius:13px;
+ padding:14px;
+ margin-bottom:12px;
 }
-
-.header h1 {
-    font-size: 25px;
-    margin: 5px 0;
-    font-weight: 900;
+.metric{font-size:12px;color:#9aabc5}
+.value{font-size:22px;font-weight:bold;margin-top:7px}
+.pair{font-size:17px;font-weight:bold}
+.signal{
+ font-size:48px;
+ font-weight:900;
+ text-align:center;
+ padding:20px 5px;
+ border-radius:12px;
+ background:#0b1425;
+ margin-top:12px;
 }
-
-.subtitle {
-    color: #a8b7cc;
-    font-size: 13px;
+.up{color:#28e69a}
+.down{color:#ff596e}
+.wait{color:#ffc65a}
+button{
+ border:0;
+ border-radius:10px;
+ padding:15px;
+ font-size:16px;
+ font-weight:bold;
+ cursor:pointer;
+ color:white;
+ background:#168bdb;
 }
-
-.panel {
-    background: #111e30;
-    border: 1px solid #263750;
-    border-radius: 17px;
-    padding: 16px;
-    margin-bottom: 13px;
+.buttons{
+ display:grid;
+ grid-template-columns:repeat(3,1fr);
+ gap:9px;
 }
-
-.pair {
-    text-align: center;
-    font-size: 20px;
-    font-weight: 900;
+.stop{background:#bd4054}
+.scan{background:#7558d8}
+table{width:100%;border-collapse:collapse;font-size:13px}
+td,th{
+ padding:11px 6px;
+ border-bottom:1px solid #293650;
+ text-align:left;
 }
-
-.timeframe {
-    text-align: center;
-    color: #a9bbd2;
-    margin-top: 5px;
+small{color:#98abc8}
+footer{
+ text-align:center;
+ color:#8294af;
+ font-size:11px;
+ padding:20px;
 }
-
-.signal-box {
-    min-height: 205px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    border-radius: 18px;
-    margin-top: 15px;
-    background: #202c3e;
-    border: 2px solid #40516b;
-}
-
-.signal {
-    font-size: 94px;
-    font-weight: 1000;
-    line-height: 1.1;
-    letter-spacing: -4px;
-}
-
-.signal.up {
-    color: #18e58a;
-}
-
-.signal.down {
-    color: #ff5368;
-}
-
-.signal.wait {
-    color: #ffc857;
-}
-
-.signal-status {
-    font-size: 14px;
-    margin-top: 9px;
-    color: #d6dfed;
-    text-align: center;
-    padding: 0 10px;
-}
-
-.confidence {
-    margin-top: 12px;
-    font-size: 16px;
-    font-weight: bold;
-}
-
-.buttons {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 10px;
-    margin-top: 15px;
-}
-
-button {
-    border: 0;
-    border-radius: 12px;
-    padding: 17px 8px;
-    font-size: 16px;
-    font-weight: 900;
-    color: white;
-    background: #1478ed;
-}
-
-button:disabled {
-    opacity: .55;
-}
-
-.stop {
-    background: #a93648;
-}
-
-.metrics {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 10px;
-}
-
-.metric {
-    background: #0b1728;
-    padding: 13px;
-    border-radius: 12px;
-}
-
-.metric small {
-    display: block;
-    color: #9fb0c6;
-    margin-bottom: 7px;
-}
-
-.metric strong {
-    font-size: 20px;
-}
-
-.section-title {
-    font-size: 16px;
-    font-weight: 900;
-    margin-bottom: 12px;
-}
-
-.row-item {
-    background: #0b1728;
-    padding: 12px;
-    border-radius: 10px;
-    margin-top: 8px;
-    display: flex;
-    justify-content: space-between;
-    gap: 8px;
-    font-size: 13px;
-}
-
-.up-text {
-    color: #18e58a;
-    font-weight: 900;
-}
-
-.down-text {
-    color: #ff5368;
-    font-weight: 900;
-}
-
-.wait-text {
-    color: #ffc857;
-    font-weight: 900;
-}
-
-.note {
-    color: #9fb0c6;
-    font-size: 12px;
-    line-height: 1.6;
-    text-align: center;
-}
-
-.error {
-    color: #ff8795;
-    font-size: 13px;
-    overflow-wrap: anywhere;
-}
-
-#connection {
-    font-weight: 900;
-}
-
-.footer {
-    text-align: center;
-    color: #8496ad;
-    font-size: 11px;
-    padding: 12px;
+@media(max-width:500px){
+ .grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .value{font-size:19px}
+ .signal{font-size:42px}
+ button{padding:13px 5px;font-size:14px}
 }
 </style>
 </head>
 
 <body>
+<header>
+ <h1>QX QUANT ULTRA</h1>
+ <div class="sub">
+ USD/BDT OTC + AUD/CHF OTC · M1 · 30 SCANNER + 70 CONFIRMATION
+ </div>
+</header>
+
 <div class="container">
 
-<div class="header">
-    <h1>QX QUANT</h1>
-    <div class="subtitle">
-        USD/BDT OTC • M1 • 30 SCANNER + 70 CONFIRMATION
-    </div>
+ <div class="grid">
+  <div class="card">
+   <div class="metric">FEED CONNECTION</div>
+   <div class="value" id="connection">STARTING</div>
+  </div>
+  <div class="card">
+   <div class="metric">CONNECTED REQUESTED PAIRS</div>
+   <div class="value" id="pairs">0 / 2</div>
+  </div>
+  <div class="card">
+   <div class="metric">LIVE TICKS</div>
+   <div class="value" id="ticks">0</div>
+  </div>
+  <div class="card">
+   <div class="metric">CANDLES</div>
+   <div class="value" id="candles">0</div>
+  </div>
+ </div>
+
+ <div class="card">
+  <div class="metric">MAIN SIGNAL · M1</div>
+  <div class="signal wait" id="mainSignal">WAIT</div>
+  <div style="text-align:center;margin-top:10px" id="mainPair">
+   Waiting for scan
+  </div>
+  <div style="text-align:center;margin-top:7px">
+   Confidence: <b id="confidence">0%</b>
+  </div>
+ </div>
+
+ <div class="buttons">
+  <button onclick="action('start')">⭐ START</button>
+  <button class="scan" onclick="action('scan')">SCAN NOW</button>
+  <button class="stop" onclick="action('stop')">STOP</button>
+ </div>
+
+ <div class="card" style="margin-top:13px">
+  <b>PAIR SIGNALS</b>
+  <div id="pairRows"></div>
+ </div>
+
+ <div class="grid">
+  <div class="card">
+   <div class="metric">SCANNER ENGINE</div>
+   <div class="value">30 AI</div>
+  </div>
+  <div class="card">
+   <div class="metric">CONFIRMATION ENGINE</div>
+   <div class="value">70 AI</div>
+  </div>
+ </div>
+
+ <div class="card">
+  <b>RECENT SIGNAL HISTORY</b>
+  <div id="history"></div>
+ </div>
+
+ <div class="card">
+  <b>SYSTEM STATUS</b>
+  <p id="message">Starting...</p>
+  <small id="lastScan"></small>
+  <p id="error" style="color:#ff7184;white-space:pre-wrap"></p>
+ </div>
+
+ <footer>
+ SIGNAL ONLY · NO BROKER LOGIN · NO AUTO TRADING<br>
+ Confidence is not a guarantee of trading results.
+ </footer>
 </div>
-
-<div class="panel">
-
-    <div class="pair" id="pair">
-        USD/BDT OTC
-    </div>
-
-    <div class="timeframe">
-        TIMEFRAME: M1
-    </div>
-
-    <div class="signal-box">
-
-        <div class="signal wait" id="signal">
-            WAIT
-        </div>
-
-        <div class="signal-status" id="signalStatus">
-            Waiting for USD/BDT OTC market data
-        </div>
-
-        <div class="confidence" id="confidence">
-            Confidence: 0%
-        </div>
-
-    </div>
-
-    <div class="buttons">
-
-        <button id="startButton"
-          onclick="startScanner()">
-            ⭐ START / GENERATE
-        </button>
-
-        <button id="scanButton"
-          onclick="scanNow()">
-            ⚡ SCAN NOW
-        </button>
-
-        <button class="stop"
-          onclick="stopScanner()">
-            STOP SCANNER
-        </button>
-
-        <button onclick="refresh()">
-            ↻ REFRESH
-        </button>
-
-    </div>
-</div>
-
-
-<div class="panel">
-
-    <div class="section-title">
-        LIVE MARKET STATUS
-    </div>
-
-    <div class="metrics">
-
-        <div class="metric">
-            <small>Connection</small>
-            <strong id="connection">STARTING</strong>
-        </div>
-
-        <div class="metric">
-            <small>USD/BDT Pair</small>
-            <strong id="pairs">0</strong>
-        </div>
-
-        <div class="metric">
-            <small>Saved Ticks</small>
-            <strong id="ticks">0</strong>
-        </div>
-
-        <div class="metric">
-            <small>Saved Candles</small>
-            <strong id="candles">0</strong>
-        </div>
-
-        <div class="metric">
-            <small>Confirmed</small>
-            <strong id="ready">0</strong>
-        </div>
-
-        <div class="metric">
-            <small>Preview</small>
-            <strong id="preview">0</strong>
-        </div>
-
-    </div>
-</div>
-
-
-<div class="panel">
-    <div class="section-title">
-        USD/BDT SIGNAL DETAILS
-    </div>
-
-    <div id="results">
-        Waiting for scanner...
-    </div>
-</div>
-
-
-<div class="panel">
-    <div class="section-title">
-        SIGNAL HISTORY
-    </div>
-
-    <div id="history">
-        No signals yet.
-    </div>
-</div>
-
-
-<div class="panel">
-    <div class="section-title">
-        SYSTEM MESSAGE
-    </div>
-
-    <div id="message" class="note">
-        Starting...
-    </div>
-
-    <div id="error" class="error"></div>
-</div>
-
-
-<div class="footer">
-    SIGNAL ONLY • NO AUTO TRADING<br>
-    PREVIEW is preliminary. CONFIRMED is a technical filter.
-    Confidence is not a guarantee of profit.
-</div>
-
-</div>
-
 
 <script>
-let busy = false;
-
-function byId(id) {
-    return document.getElementById(id);
+function cls(v){
+ if(v==="UP")return "up";
+ if(v==="DOWN")return "down";
+ return "wait";
 }
 
-function signalClass(value) {
-    if (value === "UP") return "up";
-    if (value === "DOWN") return "down";
-    return "wait";
+async function action(name){
+ try{
+  await fetch("/api/"+name,{method:"POST"});
+  refresh();
+ }catch(e){}
 }
 
-function safe(value) {
-    return String(value ?? "").replace(
-        /[&<>"']/g,
-        ch => ({
-            "&": "&amp;",
-            "<": "&lt;",
-            ">": "&gt;",
-            '"': "&quot;",
-            "'": "&#39;"
-        }[ch])
-    );
+async function refresh(){
+ try{
+  const r=await fetch("/api/state");
+  const s=await r.json();
+
+  document.getElementById("connection").textContent=s.connection;
+  document.getElementById("pairs").textContent=s.pairs+" / 2";
+  document.getElementById("ticks").textContent=s.ticks;
+  document.getElementById("candles").textContent=s.candles;
+
+  const sig=s.signal;
+  const main=document.getElementById("mainSignal");
+
+  main.textContent=sig ? sig.signal : "WAIT";
+  main.className="signal "+cls(sig ? sig.signal : "WAIT");
+
+  document.getElementById("mainPair").textContent=
+   sig ? sig.pair+" · "+sig.asset : "Waiting for scan";
+
+  document.getElementById("confidence").textContent=
+   sig ? sig.confidence+"%" : "0%";
+
+  let rows="<table><tr><th>PAIR</th><th>STATUS</th><th>SIGNAL</th><th>CONF.</th></tr>";
+
+  (s.results||[]).forEach(x=>{
+   rows+="<tr><td>"+x.pair+"</td><td>"+x.status+
+    "</td><td class='"+cls(x.signal)+"'>"+x.signal+
+    "</td><td>"+x.confidence+"%</td></tr>";
+  });
+
+  rows+="</table>";
+  document.getElementById("pairRows").innerHTML=rows;
+
+  let hist="<table><tr><th>TIME</th><th>PAIR</th><th>SIGNAL</th><th>CONF.</th></tr>";
+
+  (s.history||[]).slice(0,15).forEach(x=>{
+   hist+="<tr><td>"+x.time+"</td><td>"+x.pair+
+    "</td><td class='"+cls(x.signal)+"'>"+x.signal+
+    "</td><td>"+x.confidence+"%</td></tr>";
+  });
+
+  hist+="</table>";
+  document.getElementById("history").innerHTML=hist;
+
+  document.getElementById("message").textContent=s.message;
+  document.getElementById("lastScan").textContent=
+   "Last scan: "+(s.last_scan||"Not scanned");
+
+  document.getElementById("error").textContent=
+   s.last_error||"";
+
+ }catch(e){}
 }
 
-function showSignal(data) {
-    const value = String(
-        data?.signal || "WAIT"
-    ).toUpperCase();
-
-    const signal = byId("signal");
-
-    signal.textContent =
-        ["UP", "DOWN"].includes(value)
-        ? value
-        : "WAIT";
-
-    signal.className =
-        "signal " + signalClass(value);
-
-    byId("confidence").textContent =
-        "Confidence: " +
-        Number(data?.confidence || 0) + "%";
-
-    const status =
-        data?.status ||
-        data?.type ||
-        "WAIT";
-
-    byId("signalStatus").textContent =
-        data?.reason ||
-        (status + " • M1");
-}
-
-function renderResults(rows) {
-    if (!rows || !rows.length) {
-        return "No USD/BDT data yet.";
-    }
-
-    return rows.map(item => {
-        const signal = String(
-            item.signal || "WAIT"
-        ).toUpperCase();
-
-        const cls =
-            signal === "UP" ? "up-text" :
-            signal === "DOWN" ? "down-text" :
-            "wait-text";
-
-        return `
-        <div class="row-item">
-            <div>
-                <b>${safe(item.asset || item.pair || "USD/BDT OTC")}</b>
-                <br>
-                ${safe(item.status || item.type || "WAIT")}
-                <br>
-                <span>${safe(item.reason || "")}</span>
-            </div>
-            <div style="text-align:right">
-                <b class="${cls}">${safe(signal)}</b>
-                <br>
-                ${Number(item.confidence || 0)}%
-                <br>
-                Candles: ${Number(item.candles || 0)}
-            </div>
-        </div>`;
-    }).join("");
-}
-
-function renderHistory(rows) {
-    if (!rows || !rows.length) {
-        return "No signals yet.";
-    }
-
-    return rows.map(item => {
-        const cls =
-            item.signal === "UP" ? "up-text" :
-            "down-text";
-
-        const time = item.time
-            ? new Date(item.time * 1000)
-                .toLocaleTimeString()
-            : "--";
-
-        return `
-        <div class="row-item">
-            <span>${safe(time)}</span>
-            <b class="${cls}">
-                ${safe(item.signal)}
-            </b>
-            <span>${Number(item.confidence || 0)}%</span>
-        </div>`;
-    }).join("");
-}
-
-
-async function refresh() {
-    try {
-        const response = await fetch(
-            "/api/state",
-            {cache: "no-store"}
-        );
-
-        if (!response.ok) {
-            throw Error("HTTP " + response.status);
-        }
-
-        const data = await response.json();
-
-        byId("connection").textContent =
-            data.connection || "UNKNOWN";
-
-        byId("pairs").textContent =
-            data.pairs || 0;
-
-        byId("ticks").textContent =
-            data.ticks || 0;
-
-        byId("candles").textContent =
-            data.candles || 0;
-
-        byId("ready").textContent =
-            data.ready || 0;
-
-        byId("preview").textContent =
-            data.preview_count || 0;
-
-        byId("pair").textContent =
-            data.selected_pair || "USD/BDT OTC";
-
-        const confirmed =
-            data.signals || [];
-
-        const previews =
-            data.previews || [];
-
-        const results =
-            data.results || [];
-
-        const latest =
-            confirmed[0] ||
-            previews[0] ||
-            results[0] ||
-            null;
-
-        showSignal(latest);
-
-        byId("results").innerHTML =
-            renderResults(results);
-
-        byId("history").innerHTML =
-            renderHistory(data.history || []);
-
-        byId("message").textContent =
-            data.message || "";
-
-        byId("error").textContent =
-            data.error || "";
-
-    } catch (error) {
-        byId("connection").textContent =
-            "OFFLINE";
-
-        byId("error").textContent =
-            "API ERROR: " + error.message;
-    }
-}
-
-
-async function postAction(path) {
-    const response = await fetch(path, {
-        method: "POST",
-        cache: "no-store"
-    });
-
-    const data = await response.json();
-
-    if (!response.ok) {
-        throw Error(
-            data.error || "HTTP " + response.status
-        );
-    }
-
-    return data;
-}
-
-
-async function startScanner() {
-    if (busy) return;
-
-    busy = true;
-
-    const button = byId("startButton");
-    button.disabled = true;
-    button.textContent = "STARTING...";
-
-    try {
-        const data = await postAction("/api/start");
-
-        if (!data.ok) {
-            byId("error").textContent =
-                data.error || "Start failed";
-        }
-
-        await refresh();
-
-    } catch (error) {
-        byId("error").textContent =
-            error.message;
-
-    } finally {
-        busy = false;
-        button.disabled = false;
-        button.textContent =
-            "⭐ START / GENERATE";
-    }
-}
-
-
-async function scanNow() {
-    if (busy) return;
-
-    busy = true;
-
-    const button = byId("scanButton");
-    button.disabled = true;
-    button.textContent = "SCANNING...";
-
-    try {
-        const data = await postAction("/api/scan");
-
-        if (!data.ok) {
-            byId("error").textContent =
-                data.error || "Scan failed";
-        }
-
-        await refresh();
-
-    } catch (error) {
-        byId("error").textContent =
-            error.message;
-
-    } finally {
-        busy = false;
-        button.disabled = false;
-        button.textContent = "⚡ SCAN NOW";
-    }
-}
-
-
-async function stopScanner() {
-    try {
-        await postAction("/api/stop");
-        await refresh();
-    } catch (error) {
-        byId("error").textContent =
-            error.message;
-    }
-}
-
-
-setInterval(refresh, 2000);
+setInterval(refresh,2000);
 refresh();
-
 </script>
 </body>
 </html>
 """
 
 
-# ==================================================
-# HTTP SERVER
-# ==================================================
+# ================= HTTP SERVER =================
 
-class DashboardHandler(BaseHTTPRequestHandler):
+class Handler(BaseHTTPRequestHandler):
 
     def send_json(self, data, status=200):
-        body = json.dumps(
+        raw = json.dumps(
             data,
-            ensure_ascii=False,
             default=str
         ).encode("utf-8")
 
@@ -1145,167 +769,115 @@ class DashboardHandler(BaseHTTPRequestHandler):
             "Content-Type",
             "application/json; charset=utf-8"
         )
-        self.send_header(
-            "Content-Length",
-            str(len(body))
-        )
-        self.send_header(
-            "Cache-Control",
-            "no-store"
-        )
+        self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
-
-        self.wfile.write(body)
+        self.wfile.write(raw)
 
     def do_GET(self):
         path = urlparse(self.path).path
 
-        if path == "/":
-            body = HTML.encode("utf-8")
-
+        if path in ("/", "/index.html"):
+            raw = HTML.encode("utf-8")
             self.send_response(200)
             self.send_header(
                 "Content-Type",
                 "text/html; charset=utf-8"
             )
-            self.send_header(
-                "Content-Length",
-                str(len(body))
-            )
-            self.send_header(
-                "Cache-Control",
-                "no-store"
-            )
+            self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
+            self.wfile.write(raw)
+            return
 
-            self.wfile.write(body)
+        if path == "/api/state":
+            self.send_json(snapshot())
+            return
 
-        elif path == "/api/state":
-            self.send_json(get_state())
-
-        elif path == "/api/health":
+        if path == "/api/health":
+            s = snapshot()
             self.send_json({
-                "ok": True,
-                "service": ENGINE,
+                "running": s["running"],
+                "connection": s["connection"],
                 "timeframe": "M1",
-                "pair": "USD/BDT OTC"
+                "engine": s["engine"],
+                "pairs": s["assets"],
+                "pair_count": s["pairs"],
+                "ticks": s["ticks"],
+                "candles": s["candles"],
             })
+            return
 
-        elif path == "/api/catalog":
-            data = get_state()
-            self.send_json({
-                "assets": data["assets"],
-                "pairs": data["pairs"],
-                "selected_pair": data["selected_pair"]
-            })
-
-        elif path == "/api/journal":
-            self.send_json({
-                "history": get_state()["history"]
-            })
-
-        else:
-            self.send_json({
-                "ok": False,
-                "error": "Not found"
-            }, 404)
+        self.send_json({"error": "Not found"}, 404)
 
     def do_POST(self):
-        global scanner_enabled
-
         path = urlparse(self.path).path
 
         if path == "/api/start":
-            scanner_enabled = True
-
             with lock:
-                state["message"] = (
-                    "USD/BDT OTC scanner started"
-                )
+                state["running"] = True
 
-            start_manual_scan()
+            threading.Thread(
+                target=run_scan,
+                daemon=True
+            ).start()
 
-            self.send_json({
-                "ok": True,
-                "accepted": True,
-                "message": "Scan request accepted"
-            })
+            self.send_json({"ok": True, "running": True})
+            return
 
-        elif path == "/api/scan":
-            scanner_enabled = True
-            start_manual_scan()
+        if path == "/api/scan":
+            threading.Thread(
+                target=run_scan,
+                daemon=True
+            ).start()
 
-            self.send_json({
-                "ok": True,
-                "accepted": True,
-                "message": "Manual scan accepted"
-            })
+            self.send_json({"ok": True, "message": "Scan requested"})
+            return
 
-        elif path == "/api/stop":
-            scanner_enabled = False
-
+        if path == "/api/stop":
             with lock:
-                state["message"] = (
-                    "Scanner stopped. Feed remains connected."
-                )
+                state["running"] = False
 
-            self.send_json({
-                "ok": True,
-                "message": "Scanner stopped"
-            })
+            self.send_json({"ok": True, "running": False})
+            return
 
-        else:
-            self.send_json({
-                "ok": False,
-                "error": "Not found"
-            }, 404)
+        self.send_json({"error": "Not found"}, 404)
 
-    def log_message(self, fmt, *args):
-        print(
-            "HTTP:",
-            fmt % args,
-            flush=True
-        )
+    def log_message(self, format, *args):
+        return
 
 
-# ==================================================
-# MAIN
-# ==================================================
+# ================= MAIN =================
 
 def main():
-    print("=" * 55, flush=True)
-    print("QX QUANT USD/BDT OTC DASHBOARD", flush=True)
-    print("TIMEFRAME: M1", flush=True)
-    print("ENGINE: 30 SCANNER + 70 CONFIRMATION", flush=True)
-    print("SIGNAL ONLY - NO AUTO TRADING", flush=True)
-    print("=" * 55, flush=True)
+    print("=" * 55)
+    print("QX QUANT DUAL OTC DASHBOARD STARTED")
+    print("USD/BDT OTC + AUDCHF OTC")
+    print("30 Scanner + 70 Confirmation")
+    print("M1 | SIGNAL ONLY | NO AUTO TRADING")
+    print("PORT:", PORT)
+    print("=" * 55)
 
     threading.Thread(
-        target=start_feed,
-        daemon=True,
-        name="MarketQX-Feed"
+        target=feed_worker,
+        daemon=True
     ).start()
 
     threading.Thread(
         target=scanner_worker,
-        daemon=True,
-        name="USD-BDT-Scanner"
+        daemon=True
     ).start()
 
     server = ThreadingHTTPServer(
         (HOST, PORT),
-        DashboardHandler
+        Handler
     )
 
-    server.daemon_threads = True
-
-    print(
-        "DASHBOARD RUNNING ON PORT",
-        PORT,
-        flush=True
-    )
-
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_event.set()
+        server.server_close()
 
 
 if __name__ == "__main__":
