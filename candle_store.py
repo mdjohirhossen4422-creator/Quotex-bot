@@ -18,177 +18,156 @@ TARGET_PAIRS = (
     "AUDCHF_otc",
 )
 
-PERIODS = (60,)
-
 
 class CandleStore:
 
-    def __init__(self, db_path=None):
-        self.db_path = db_path or DB_PATH
-        self.lock = threading.RLock()
+    def __init__(self, path=None):
+        self.path = path or DB_PATH
 
-        folder = os.path.dirname(self.db_path)
+        folder = os.path.dirname(self.path)
         if folder:
             os.makedirs(folder, exist_ok=True)
 
-        self._init_db()
+        self.lock = threading.RLock()
+        self.init_db()
 
-    def _connect(self):
-        conn = sqlite3.connect(
-            self.db_path,
-            timeout=30,
-            check_same_thread=False
+    def connect(self):
+        con = sqlite3.connect(
+            self.path,
+            timeout=30
         )
-        conn.execute("PRAGMA journal_mode=WAL")
-        return conn
+        con.execute("PRAGMA journal_mode=WAL")
+        return con
 
-    def _init_db(self):
-        with self._connect() as conn:
-            conn.execute("""
+    def init_db(self):
+
+        with self.connect() as con:
+
+            con.execute("""
                 CREATE TABLE IF NOT EXISTS candles (
-                    symbol TEXT NOT NULL,
+                    pair TEXT NOT NULL,
                     period INTEGER NOT NULL,
-                    timestamp INTEGER NOT NULL,
+                    ts INTEGER NOT NULL,
                     open REAL NOT NULL,
                     high REAL NOT NULL,
                     low REAL NOT NULL,
                     close REAL NOT NULL,
                     volume REAL DEFAULT 0,
-                    complete INTEGER DEFAULT 1,
-                    PRIMARY KEY(symbol, period, timestamp)
+                    PRIMARY KEY(pair, period, ts)
                 )
             """)
 
-            conn.execute("""
+            con.execute("""
                 CREATE TABLE IF NOT EXISTS feed_stats (
-                    id INTEGER PRIMARY KEY CHECK(id=1),
-                    fetched_candles INTEGER DEFAULT 0,
-                    updated_at INTEGER DEFAULT 0
+                    id INTEGER PRIMARY KEY,
+                    ticks INTEGER DEFAULT 0,
+                    updated INTEGER DEFAULT 0
                 )
             """)
 
-            conn.execute("""
+            con.execute("""
                 INSERT OR IGNORE INTO feed_stats
-                (id, fetched_candles, updated_at)
+                (id, ticks, updated)
                 VALUES (1, 0, 0)
             """)
 
-    def add_candle(self, asset, candle, period=60):
-        try:
-            if candle.get("complete") is not True:
-                return False
+    def add_candle(self, pair, period, candle):
 
-            timestamp = int(
-                candle.get("time", candle.get("timestamp"))
-            )
+        if isinstance(candle, dict):
 
-            op = float(candle["open"])
-            hi = float(candle["high"])
-            lo = float(candle["low"])
-            cl = float(candle["close"])
+            ts = int(candle.get("time", 0))
+            o = float(candle["open"])
+            h = float(candle["high"])
+            l = float(candle["low"])
+            c = float(candle["close"])
+            v = float(candle.get("volume", 0) or 0)
 
-            if timestamp <= 0:
-                return False
+        else:
 
-            if hi < max(op, cl, lo):
-                return False
+            ts, o, h, l, c = candle[:5]
+            v = candle[5] if len(candle) > 5 else 0
 
-            if lo > min(op, cl, hi):
-                return False
+            ts = int(ts)
+            o, h, l, c = map(float, (o, h, l, c))
+            v = float(v or 0)
 
-            with self.lock:
-                with self._connect() as conn:
-                    cursor = conn.execute("""
-                        INSERT OR IGNORE INTO candles
-                        (symbol, period, timestamp, open, high,
-                         low, close, volume, complete)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
-                    """, (
-                        asset, int(period), timestamp,
-                        op, hi, lo, cl,
-                        float(candle.get("volume", 0) or 0)
-                    ))
+        if ts <= 0:
+            return
 
-                    inserted = cursor.rowcount > 0
+        with self.lock, self.connect() as con:
 
-                    if inserted:
-                        conn.execute("""
-                            UPDATE feed_stats
-                            SET fetched_candles = fetched_candles + 1,
-                                updated_at = ?
-                            WHERE id=1
-                        """, (int(time.time()),))
+            con.execute("""
+                INSERT OR REPLACE INTO candles
+                (pair, period, ts, open, high, low, close, volume)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                pair, int(period), ts,
+                o, h, l, c, v
+            ))
 
-            return inserted
+            con.execute("""
+                UPDATE feed_stats
+                SET ticks=ticks+1, updated=?
+                WHERE id=1
+            """, (int(time.time()),))
 
-        except Exception:
-            log.exception("Candle save failed: %s", asset)
-            return False
+    def add_candles(self, pair, period, candles):
 
-    def add_tick(self, asset, price, timestamp=None, period=60):
-        return False
+        for candle in candles:
+            self.add_candle(pair, period, candle)
 
     def get_candles(
         self,
-        asset,
+        pair,
         period=60,
         limit=300,
         completed_only=True
     ):
-        try:
-            query = """
-                SELECT timestamp, open, high, low, close, volume
+
+        with self.lock, self.connect() as con:
+
+            rows = con.execute("""
+                SELECT ts, open, high, low, close, volume
                 FROM candles
-                WHERE symbol=? AND period=?
-            """
+                WHERE pair=? AND period=?
+                ORDER BY ts DESC
+                LIMIT ?
+            """, (
+                pair,
+                int(period),
+                int(limit)
+            )).fetchall()
 
-            if completed_only:
-                query += " AND complete=1"
+        return [
+            tuple(row)
+            for row in reversed(rows)
+        ]
 
-            query += " ORDER BY timestamp DESC LIMIT ?"
-
-            with self.lock:
-                with self._connect() as conn:
-                    rows = conn.execute(
-                        query,
-                        (asset, int(period), int(limit))
-                    ).fetchall()
-
-            rows.reverse()
-            return rows
-
-        except Exception:
-            log.exception("Candle read failed: %s", asset)
-            return []
-
-    def current_candle(self, asset, period=60):
+    def current_candle(self, pair, period=60):
         return None
 
     def count(self):
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) FROM candles WHERE complete=1"
+
+        with self.connect() as con:
+
+            row = con.execute(
+                "SELECT COUNT(*) FROM candles"
             ).fetchone()
-        return int(row[0] or 0)
+
+        return int(row[0])
 
     def total_ticks(self):
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT fetched_candles FROM feed_stats WHERE id=1"
+
+        with self.connect() as con:
+
+            row = con.execute(
+                "SELECT ticks FROM feed_stats WHERE id=1"
             ).fetchone()
-        return int(row[0] or 0)
 
-    def diagnostics(self):
-        result = {}
+        return int(row[0])
 
-        for pair in TARGET_PAIRS:
-            rows = self.get_candles(pair, 60, 500, True)
-            result[pair] = {
-                "candles": len(rows),
-                "latest_time": rows[-1][0] if rows else None
-            }
-
-        return result
+    def assets(self):
+        return list(TARGET_PAIRS)
 
 
 class MultiFeed:
@@ -198,44 +177,41 @@ class MultiFeed:
         assets=None,
         periods=None,
         wait_instruments=45,
-        verbose=True,
-        store=None,
-        poll_seconds=None,
-        **kwargs
+        verbose=True
     ):
+
         self.assets = list(assets or TARGET_PAIRS)
         self.periods = list(periods or [60])
-        self.store = store
 
-        self.poll_seconds = max(
-            120,
-            int(poll_seconds or os.getenv(
-                "OTCFEED_POLL_SECONDS", "120"
-            ))
-        )
+        self.client = MarketQX()
 
-        self.client = MarketQX(
-            assets=self.assets,
-            periods=self.periods
-        )
-
+        self.store = None
         self.connected = False
         self.running = False
+
         self.last_error = None
         self.last_poll = None
-        self.last_success = None
-        self.available_assets = []
+        self.last_event = None
+
+        self.ticks_received = 0
+
+        self.poll_seconds = max(
+            60,
+            int(os.getenv("OTCFEED_POLL_SECONDS", "120"))
+        )
 
         self.stop_event = threading.Event()
         self.thread = None
 
     def start(self, store=None):
-        # Compatible with dashboard.py: feed.start(store)
+
         if store is not None:
             self.store = store
 
         if self.store is None:
-            self.store = CandleStore()
+            raise ValueError(
+                "MultiFeed.start(store) requires CandleStore"
+            )
 
         if self.running:
             return
@@ -244,114 +220,110 @@ class MultiFeed:
         self.stop_event.clear()
 
         self.thread = threading.Thread(
-            target=self._worker,
+            target=self.run,
             daemon=True,
-            name="OTCFeedWorker"
+            name="otcfeed-worker"
         )
+
         self.thread.start()
 
-        log.info("OTCFeed worker started")
+    def run(self):
 
-    def _worker(self):
         while not self.stop_event.is_set():
+
             try:
+
                 if not self.client.connected:
-                    if not self.client.connect():
-                        self.connected = False
-                        self.last_error = self.client.last_error
-                        self.stop_event.wait(30)
-                        continue
+                    self.client.connect()
+
+                if not self.client.connected:
+
+                    self.connected = False
+                    self.last_error = self.client.last_error
+
+                    self.stop_event.wait(30)
+                    continue
 
                 available = set(
                     self.client.available_quotex_symbols()
                 )
 
-                self.available_assets = [
-                    pair for pair in self.assets
-                    if pair in available
+                missing = [
+                    p for p in self.assets
+                    if p not in available
                 ]
 
-                if not self.available_assets:
-                    self.connected = False
+                if missing:
+
                     self.last_error = (
-                        "Requested Quotex pairs not found: "
-                        + ", ".join(self.assets)
+                        "Symbols unavailable: "
+                        + ", ".join(missing)
                     )
+
                     log.error(self.last_error)
-                    self.stop_event.wait(120)
-                    continue
 
-                failed = []
-                saved = 0
+                for pair in self.assets:
 
-                for pair in self.available_assets:
                     if self.stop_event.is_set():
                         break
 
-                    candles = self.client.load_history(
-                        pair,
-                        period=60,
-                        limit=500
-                    )
-
-                    if self.client.last_error:
-                        failed.append(pair)
+                    if pair not in available:
                         continue
 
-                    for candle in candles:
-                        if self.store.add_candle(
-                            pair, candle, 60
-                        ):
-                            saved += 1
+                    candles = self.client.load_history(
+                        pair,
+                        limit=300
+                    )
 
+                    self.store.add_candles(
+                        pair,
+                        60,
+                        candles
+                    )
+
+                    self.ticks_received += len(candles)
+
+                    self.last_event = (
+                        "Saved %s candles for %s"
+                        % (len(candles), pair)
+                    )
+
+                self.connected = self.client.connected
                 self.last_poll = int(time.time())
 
-                if failed:
-                    self.connected = False
-                    self.last_error = (
-                        "Candle fetch failed: "
-                        + ", ".join(failed)
-                    )
-                else:
-                    self.connected = True
-                    self.last_error = None
-                    self.last_success = self.last_poll
+            except Exception as error:
 
-                log.info(
-                    "OTCFeed poll finished. Saved=%s",
-                    saved
-                )
-
-                self.stop_event.wait(self.poll_seconds)
-
-            except Exception as exc:
+                self.last_error = str(error)
                 self.connected = False
-                self.last_error = str(exc)
-                log.exception("Feed worker failed")
-                self.stop_event.wait(30)
+
+                log.exception("Feed polling error")
+
+                if "401" in str(error):
+                    self.client.connected = False
+
+            self.stop_event.wait(self.poll_seconds)
 
     def status(self):
+
+        client_status = self.client.status()
+
         return {
-            "running": self.running,
             "connected": self.connected,
-            "last_error": self.last_error,
+            "client": client_status,
+            "transport_connected": self.connected,
+            "ticks_received": self.ticks_received,
+            "last_event": self.last_event,
+            "last_error": (
+                self.last_error
+                or client_status.get("last_error")
+            ),
             "last_poll": self.last_poll,
-            "last_success": self.last_success,
             "poll_seconds": self.poll_seconds,
-            "data_mode": "FREE_PLAN_DELAYED_DATA",
-            "available_assets": self.available_assets,
-            "client": self.client.status(),
-            "store": (
-                self.store.diagnostics()
-                if self.store else {}
-            )
+            "provider": "OTCFeed REST"
         }
 
     def stop(self):
-        self.running = False
-        self.connected = False
-        self.stop_event.set()
-        self.client.close()
 
-    def close(self):
-        self.stop()
+        self.stop_event.set()
+        self.running = False
+        self.client.close()
