@@ -1,154 +1,400 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+QX QUANT - M1 OTC SIGNAL ENGINE
+30 scanner votes + 70 confirmation votes.
+Transparent technical/statistical rules; not a trained AI model.
+No broker login, no auto trading, and no guaranteed accuracy.
+
+Interface expected by dashboard.py:
+    from scan import analyze_pair
+    result = analyze_pair(asset, feed, period=60)
+
+The engine needs completed OHLC candles. It supports common dict and tuple/list
+candle formats and returns WAIT when data is missing or insufficient.
+"""
+
 from __future__ import annotations
-import math, time
 
-SCANNER_COUNT=30
-CONFIRMATION_COUNT=70
-TOTAL_SENSORS=100
-PREVIEW_MIN_CANDLES=5
-CONFIRMED_MIN_CANDLES=8
+import math
+from statistics import mean, pstdev
 
-def _row(item):
+
+# ----------------------------- configuration -----------------------------
+
+MIN_CANDLES = 35
+MIN_CONFIDENCE = 58.0
+MIN_MARGIN = 8.0
+MIN_AGREEMENT = 0.56
+MAX_CANDLES = 180
+
+# Weighted vote groups sum to 30 scanner votes and 70 confirmation votes.
+SCANNER_WEIGHTS = {
+    "ema_trend": 5,
+    "sma_trend": 4,
+    "momentum": 4,
+    "rsi": 4,
+    "macd": 4,
+    "breakout": 3,
+    "candle_body": 3,
+    "range_position": 3,
+}
+CONFIRM_WEIGHTS = {
+    "trend_strength": 10,
+    "higher_lows": 8,
+    "lower_highs": 8,
+    "volatility": 7,
+    "volume_proxy": 5,
+    "wick_rejection": 8,
+    "multi_window": 10,
+    "mean_reversion": 7,
+    "noise_filter": 7,
+}
+
+
+def _num(value):
     try:
-        if isinstance(item,dict):
-            ts=item.get("timestamp",item.get("time",item.get("from",item.get("at"))))
-            op=item.get("open",item.get("o")); cl=item.get("close",item.get("c"))
-            hi=item.get("high",item.get("max",item.get("h"))); lo=item.get("low",item.get("min",item.get("l")))
-        else: ts,op,cl,hi,lo=item[:5]
-        ts=float(ts); ts=ts/1000 if ts>10_000_000_000 else ts
-        op,cl,hi,lo=map(float,(op,cl,hi,lo))
-        if ts<=0 or min(op,cl,hi,lo)<=0 or not all(math.isfinite(x) for x in (ts,op,cl,hi,lo)): return None
-        return int(ts),op,cl,max(hi,op,cl),min(lo,op,cl)
-    except Exception: return None
+        x = float(value)
+        return x if math.isfinite(x) else None
+    except (TypeError, ValueError):
+        return None
 
-def _get_candles(feed,asset,period=60,limit=160):
-    rows=None
-    for obj in (feed,getattr(feed,"store",None)):
-        fn=getattr(obj,"get_candles",None) if obj is not None else None
-        if callable(fn):
-            try: rows=fn(asset,period,limit)
-            except TypeError:
-                try: rows=fn(asset=asset,period=period,limit=limit)
-                except Exception: rows=None
-            except Exception: rows=None
-            if rows is not None: break
-    cleaned=[_row(x) for x in (rows or [])]
-    by_ts={x[0]:x for x in cleaned if x}
-    return [by_ts[k] for k in sorted(by_ts)][-limit:]
 
-def _ema(v,n):
-    if not v:return []
-    a=2/(n+1); out=[v[0]]
-    for x in v[1:]:out.append(a*x+(1-a)*out[-1])
-    return out
+def _read_candle(row):
+    """Return (open, high, low, close, volume, timestamp)."""
+    if isinstance(row, dict):
+        def pick(*names):
+            for name in names:
+                if row.get(name) is not None:
+                    return row.get(name)
+            return None
 
-def _rsi(v,n=14):
-    d=[v[i]-v[i-1] for i in range(1,len(v))][-n:]
-    if not d:return 50.0
-    g=sum(max(x,0) for x in d)/len(d); l=sum(max(-x,0) for x in d)/len(d)
-    if l<=1e-15:return 100.0 if g>1e-15 else 50.0
-    return 100-100/(1+g/l)
+        o = _num(pick("open", "o"))
+        h = _num(pick("high", "h"))
+        l = _num(pick("low", "l"))
+        c = _num(pick("close", "c"))
+        v = _num(pick("volume", "vol", "v", "tick_volume"))
+        t = pick("time", "timestamp", "from", "at", "start")
+        if c is None:
+            return None
+        if o is None:
+            o = c
+        if h is None:
+            h = max(o, c)
+        if l is None:
+            l = min(o, c)
+        return o, max(h, o, c), min(l, o, c), c, v, t
 
-def _vote(x,t):
-    return 1 if x>t else -1 if x < -t else 0
+    if isinstance(row, (list, tuple)):
+        # Common layouts:
+        # [timestamp, open, close, high, low, ...]
+        # [timestamp, open, high, low, close, ...]
+        # [open, high, low, close, ...]
+        if len(row) >= 5:
+            vals = [_num(x) for x in row[:5]]
+            if any(x is None for x in vals[1:5]):
+                return None
+            # Most candle-store implementations in this project use
+            # [timestamp, open, close, high, low].
+            t, o, c, h, l = row[:5]
+            o, h, l, c = map(_num, (o, h, l, c))
+            v = _num(row[5]) if len(row) > 5 else None
+            if all(x is not None for x in (o, h, l, c)):
+                return o, max(h, o, c), min(l, o, c), c, v, t
+        if len(row) >= 4:
+            o, h, l, c = map(_num, row[:4])
+            if all(x is not None for x in (o, h, l, c)):
+                v = _num(row[4]) if len(row) > 4 else None
+                return o, max(h, o, c), min(l, o, c), c, v, None
+    return None
 
-def _analyse(asset,c,period=60):
-    n=len(c); ts=c[-1][0] if c else None
-    out={"asset":asset,"pair":asset,"timeframe":"M1" if period==60 else str(period),
-         "candles":n,"required_candles":8,"latest_candle_ts":ts,
-         "scanner_up":0,"scanner_down":0,"confirmation_up":0,"confirmation_down":0,
-         "scanner_agreement":0,"confirmation_agreement":0,"confidence":0,
-         "status":"WAIT","direction":"WAIT","signal":"WAIT","reason":"Not enough completed candle data"}
-    if n<5:return out
-    o=[x[1] for x in c]; cl=[x[2] for x in c]; hi=[x[3] for x in c]; lo=[x[4] for x in c]
-    ch=[(cl[i]-cl[i-1])/max(abs(cl[i-1]),1e-12) for i in range(1,n)]
-    e5,e9,e20=_ema(cl,5),_ema(cl,9),_ema(cl,20)
-    rsi=_rsi(cl); scale=max(abs(cl[-1]),1e-12)
-    ran=max(hi[-1]-lo[-1],scale*1e-8,1e-12)
-    body=(cl[-1]-o[-1])/ran; pos=(cl[-1]-lo[-1])/ran
-    avg=sum(max(hi[i]-lo[i],1e-12) for i in range(max(0,n-14),n))/min(14,n)
-    vr=(hi[-1]-lo[-1])/max(avg,1e-12)
-    gap=e5[-1]-e9[-1]; longgap=e9[-1]-e20[-1]
-    mom3=cl[-1]-cl[-min(4,n)]; mom5=cl[-1]-cl[-min(6,n)]
-    drift=sum(ch[-min(8,len(ch)):]) if ch else 0.0
-    su=sd=0
-    # 30 scanners in six symmetric families, five thresholds each.
-    for i in range(30):
-        f,v=i%6,i//6; t=scale*(.000008+v*.000008)
-        if f==0: vote=_vote(sum(ch[-(2+v):]),.000012+v*.000012)
-        elif f==1: vote=_vote(gap,t*.12)
-        elif f==2: vote=_vote(mom3,t)
-        elif f==3: vote=_vote(pos-.5,.025+v*.015)
-        elif f==4: vote=_vote(body,.06+v*.07)
-        else: vote=_vote(gap+longgap*.25,t*.1)
-        if vote>0:su+=1
-        elif vote<0:sd+=1
-    cu=cd=0
-    # 70 confirmation sensors, ten variants in seven balanced rule families.
-    for i in range(70):
-        f,v=i%7,i//7; vote=0
-        if f==0:
-            margin=scale*(.000004*(v+1))
-            if e5[-1]>e9[-1]+margin and e9[-1]>e20[-1]:vote=1
-            elif e5[-1]<e9[-1]-margin and e9[-1]<e20[-1]:vote=-1
-        elif f==1:
-            if 54+v*1.5<rsi<78:vote=1
-            elif 22<rsi<46-v*1.5:vote=-1
-        elif f==2:vote=_vote(gap+longgap*(.2+v*.08),scale*(.000004+v*.000004))
-        elif f==3:
-            edge=.54+v*.025
-            if pos>edge:vote=1
-            elif pos<1-edge:vote=-1
-        elif f==4:
-            if cl[-1]>cl[-2] and hi[-1]>=hi[-2]:vote=1
-            elif cl[-1]<cl[-2] and lo[-1]<=lo[-2]:vote=-1
-        elif f==5:
-            edge=.08+v*.065
-            if body>edge:vote=1
-            elif body < -edge:vote=-1
-        elif vr<3.2+v*.2:
-            t=scale*(.000005+v*.000005)
-            if mom5>t and drift>0:vote=1
-            elif mom5 < -t and drift<0:vote=-1
-        if vote>0:cu+=1
-        elif vote<0:cd+=1
-    sa=su+sd; ca=cu+cd
-    sw="UP" if su>sd else "DOWN" if sd>su else "WAIT"
-    cw="UP" if cu>cd else "DOWN" if cd>cu else "WAIT"
-    same=sw!="WAIT" and sw==cw
-    sagr=max(su,sd)/max(1,sa); cagr=max(cu,cd)/max(1,ca)
-    confidence=round(100*(.4*sagr+.6*cagr)) if same else 0
-    enough=(sa>=(8 if n<8 else 12) and ca>=(18 if n<8 else 25))
-    strong=sagr>=.58 and cagr>=.60 and confidence>=60
-    direction=sw if same and enough and strong else "WAIT"
-    if direction=="WAIT":
-        status="WAIT"; reason="UP/DOWN votes mixed or weak; waiting for clearer confirmation"; confidence=0
-    elif n<8:
-        status="PREVIEW"; confidence=min(confidence,69); reason=f"Preliminary {direction} bias; {n}/8 candles"
+
+def _load_candles(feed, asset, period):
+    candidates = []
+    for obj in (feed, getattr(feed, "store", None)):
+        if obj is None:
+            continue
+        for method_name in ("get_candles", "candles", "load_candles"):
+            method = getattr(obj, method_name, None)
+            if not callable(method):
+                continue
+            for args, kwargs in (
+                ((asset, period, MAX_CANDLES), {}),
+                ((asset, period), {"limit": MAX_CANDLES}),
+                ((asset,), {"period": period, "limit": MAX_CANDLES}),
+                ((asset,), {"timeframe": period, "limit": MAX_CANDLES}),
+            ):
+                try:
+                    result = method(*args, **kwargs)
+                    if result:
+                        candidates = list(result)
+                        break
+                except TypeError:
+                    continue
+                except Exception:
+                    continue
+            if candidates:
+                break
+        if candidates:
+            break
+    parsed = []
+    for row in candidates:
+        candle = _read_candle(row)
+        if candle:
+            parsed.append(candle)
+    # Remove consecutive duplicate timestamps, if present.
+    out = []
+    last_ts = object()
+    for candle in parsed:
+        ts = candle[5]
+        if ts is not None and ts == last_ts:
+            out[-1] = candle
+            continue
+        out.append(candle)
+        last_ts = ts
+    return out[-MAX_CANDLES:]
+
+
+def _ema(values, period):
+    if not values:
+        return []
+    alpha = 2.0 / (period + 1.0)
+    result = [values[0]]
+    for value in values[1:]:
+        result.append(alpha * value + (1 - alpha) * result[-1])
+    return result
+
+
+def _sma(values, period):
+    if len(values) < period:
+        return None
+    return mean(values[-period:])
+
+
+def _rsi(values, period=14):
+    if len(values) <= period:
+        return 50.0
+    changes = [values[i] - values[i - 1] for i in range(1, len(values))]
+    gains = [max(x, 0.0) for x in changes[-period:]]
+    losses = [max(-x, 0.0) for x in changes[-period:]]
+    avg_gain, avg_loss = mean(gains), mean(losses)
+    if avg_loss == 0:
+        return 100.0 if avg_gain > 0 else 50.0
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+def _vote(score, weight, threshold=0.0):
+    if score > threshold:
+        return weight
+    if score < -threshold:
+        return -weight
+    return 0
+
+
+def _safe_ratio(a, b, default=0.0):
+    return a / b if abs(b) > 1e-12 else default
+
+
+def _analyze(candles):
+    opens = [x[0] for x in candles]
+    highs = [x[1] for x in candles]
+    lows = [x[2] for x in candles]
+    closes = [x[3] for x in candles]
+    volumes = [x[4] for x in candles]
+
+    last = closes[-1]
+    prev = closes[-2]
+    ranges = [max(h - l, abs(h - c), abs(l - c), 1e-12)
+              for h, l, c in zip(highs, lows, closes)]
+    candle_range = ranges[-1]
+    body = last - opens[-1]
+    body_ratio = abs(body) / candle_range
+    upper_wick = highs[-1] - max(opens[-1], last)
+    lower_wick = min(opens[-1], last) - lows[-1]
+
+    e8, e13, e21, e34 = (_ema(closes, n) for n in (8, 13, 21, 34))
+    rsi = _rsi(closes)
+    macd_line = _ema(closes, 12)[-1] - _ema(closes, 26)[-1]
+    macd_signal_series = _ema(
+        [a - b for a, b in zip(_ema(closes, 12), _ema(closes, 26))], 9
+    )
+    macd_hist = macd_line - macd_signal_series[-1]
+
+    atr = mean(ranges[-14:])
+    atr_pct = _safe_ratio(atr, abs(last), 0.0)
+    returns = [
+        _safe_ratio(closes[i] - closes[i - 1], abs(closes[i - 1]), 0.0)
+        for i in range(max(1, len(closes) - 20), len(closes))
+    ]
+    noise = pstdev(returns) if len(returns) > 1 else 0.0
+
+    scanner = {}
+    confirm = {}
+
+    # 30 scanner votes.
+    scanner["ema_trend"] = _vote(e8[-1] - e21[-1], 5, atr * 0.025)
+    scanner["sma_trend"] = _vote(
+        _sma(closes, 5) - _sma(closes, 20), 4, atr * 0.02
+    )
+    scanner["momentum"] = _vote(last - closes[-4], 4, atr * 0.06)
+    scanner["rsi"] = 4 if 52 <= rsi <= 72 else (-4 if 28 <= rsi <= 48 else 0)
+    scanner["macd"] = _vote(macd_hist, 4, atr * 0.005)
+    prior_high = max(highs[-21:-1])
+    prior_low = min(lows[-21:-1])
+    scanner["breakout"] = 3 if last > prior_high else (-3 if last < prior_low else 0)
+    scanner["candle_body"] = _vote(body, 3, candle_range * 0.12)
+    mid = (max(highs[-20:]) + min(lows[-20:])) / 2
+    scanner["range_position"] = _vote(last - mid, 3, atr * 0.04)
+
+    # 70 confirmation votes.
+    trend_gap = e13[-1] - e34[-1]
+    confirm["trend_strength"] = _vote(trend_gap, 10, atr * 0.04)
+
+    recent_lows = lows[-6:]
+    recent_highs = highs[-6:]
+    higher_low = recent_lows[-1] > min(recent_lows[:-1])
+    lower_high = recent_highs[-1] < max(recent_highs[:-1])
+    confirm["higher_lows"] = 8 if higher_low and last >= prev else 0
+    confirm["lower_highs"] = -8 if lower_high and last <= prev else 0
+
+    # A very small range often means weak direction; large volatility is not
+    # automatically bullish or bearish, so this vote confirms direction only
+    # when current movement agrees with the recent trend.
+    vol_ok = atr_pct > 0 and noise < max(atr_pct * 0.9, 1e-8)
+    confirm["volatility"] = _vote(last - closes[-5], 7, atr * 0.08) if vol_ok else 0
+
+    valid_vol = [v for v in volumes if v is not None and v > 0]
+    if len(valid_vol) >= 8:
+        avg_vol = mean(valid_vol[-8:-1])
+        confirm["volume_proxy"] = _vote(body, 5, candle_range * 0.1) if volumes[-1] and volumes[-1] >= avg_vol else 0
     else:
-        status="CONFIRMED"; reason=f"Scanner and confirmation agree: {direction}"
-    out.update({"scanner_up":su,"scanner_down":sd,"confirmation_up":cu,"confirmation_down":cd,
-        "scanner_active":sa,"confirmation_active":ca,"scanner_agreement":round(sagr*100),
-        "confirmation_agreement":round(cagr*100),"confidence":confidence,"status":status,
-        "direction":direction,"signal":direction,"reason":reason,"rsi":round(rsi,1),
-        "volatility_ratio":round(vr,2),"latest_close":cl[-1]})
-    return out
+        confirm["volume_proxy"] = 0
 
-def analyze_pair(asset,feed,period=60):
-    return _analyse(asset,_get_candles(feed,asset,period),period)
+    # Wick rejection: long lower wick supports UP; long upper wick supports DOWN.
+    confirm["wick_rejection"] = (
+        8 if lower_wick > candle_range * 0.48 and body >= 0 else
+        -8 if upper_wick > candle_range * 0.48 and body <= 0 else 0
+    )
 
-def scan_all(assets=None,feed=None,engine="hybrid",top=300,include_neutral=True,period=60,**kwargs):
-    results=[]
-    for asset in list(assets or []):
-        try:r=analyze_pair(asset,feed,period)
-        except Exception as e:
-            r={"asset":asset,"pair":asset,"status":"WAIT","direction":"WAIT","signal":"WAIT","confidence":0,
-               "candles":0,"required_candles":8,"latest_candle_ts":None,"reason":str(e),
-               "scanner_up":0,"scanner_down":0,"confirmation_up":0,"confirmation_down":0}
-        results.append(r)
-    results.sort(key=lambda x:(x.get("status")=="CONFIRMED",x.get("confidence",0)),reverse=True)
-    return {"engine":"30 SCANNER + 70 CONFIRMATION","sensor_count":100,"scanner_count":30,
-            "confirmation_count":70,"results":results[:top],
-            "signals":[x for x in results if x.get("status")=="CONFIRMED"],
-            "previews":[x for x in results if x.get("status")=="PREVIEW"],
-            "scan_meta":{"assets":len(assets or []),"period":period,"scanned_at":int(time.time())}}
-analyze=analyze_pair
+    short_move = closes[-1] - closes[-4]
+    medium_move = closes[-1] - closes[-9]
+    long_move = closes[-1] - closes[-21]
+    multi_score = (
+        (1 if short_move > 0 else -1 if short_move < 0 else 0) +
+        (1 if medium_move > 0 else -1 if medium_move < 0 else 0) +
+        (1 if long_move > 0 else -1 if long_move < 0 else 0)
+    )
+    confirm["multi_window"] = _vote(multi_score, 10, 0.5)
+
+    # Mean-reversion vote is deliberately small and activates only at extremes.
+    confirm["mean_reversion"] = (
+        7 if rsi < 25 and last >= prev else
+        -7 if rsi > 75 and last <= prev else 0
+    )
+
+    # Penalize unstable/noisy candles; no direction vote when current body is tiny.
+    if body_ratio < 0.12 or noise > max(atr_pct * 1.8, 1e-7):
+        confirm["noise_filter"] = 0
+    else:
+        confirm["noise_filter"] = _vote(body, 7, candle_range * 0.18)
+
+    scan_score = sum(scanner.values())
+    confirm_score = sum(confirm.values())
+    combined = scan_score + confirm_score
+    max_total = sum(SCANNER_WEIGHTS.values()) + sum(CONFIRM_WEIGHTS.values())
+    normalized = 100.0 * combined / max_total
+
+    up_votes = sum(v for v in list(scanner.values()) + list(confirm.values()) if v > 0)
+    down_votes = sum(-v for v in list(scanner.values()) + list(confirm.values()) if v < 0)
+    total_cast = up_votes + down_votes
+    agreement = max(up_votes, down_votes) / total_cast if total_cast else 0.0
+
+    direction = "UP" if combined > 0 else "DOWN" if combined < 0 else "WAIT"
+    confidence = min(95.0, 50.0 + abs(normalized) * 0.45 + max(0.0, agreement - 0.5) * 35.0)
+
+    # Avoid forcing a trade in sideways/contradictory conditions.
+    if (
+        direction == "WAIT"
+        or abs(normalized) < MIN_MARGIN
+        or confidence < MIN_CONFIDENCE
+        or agreement < MIN_AGREEMENT
+    ):
+        direction = "WAIT"
+        status = "WAIT"
+    else:
+        status = "CONFIRMED" if confidence >= 70 and agreement >= 0.68 else "PREVIEW"
+
+    return {
+        "direction": direction,
+        "signal": direction,
+        "status": status,
+        "confidence": round(confidence, 1),
+        "agreement": round(agreement * 100, 1),
+        "scanner_up": sum(v for v in scanner.values() if v > 0),
+        "scanner_down": sum(-v for v in scanner.values() if v < 0),
+        "confirmation_up": sum(v for v in confirm.values() if v > 0),
+        "confirmation_down": sum(-v for v in confirm.values() if v < 0),
+        "scanner_score": scan_score,
+        "confirmation_score": confirm_score,
+        "rsi": round(rsi, 2),
+        "atr_percent": round(atr_pct * 100, 5),
+        "candle_count": len(candles),
+        "detail": "30 scanner + 70 confirmation weighted technical votes",
+        "sensors": {
+            "scanner": scanner,
+            "confirmation": confirm,
+        },
+    }
+
+
+def analyze_pair(asset, feed, period=60):
+    """Analyze one OTC pair and return a dashboard-compatible result."""
+    asset = str(asset or "")
+    if not asset.lower().endswith("_otc"):
+        return {
+            "asset": asset, "direction": "WAIT", "signal": "WAIT",
+            "status": "WAIT", "confidence": 0.0,
+            "detail": "Only OTC pairs are enabled.",
+        }
+
+    candles = _load_candles(feed, int(period))
+    if len(candles) < MIN_CANDLES:
+        return {
+            "asset": asset, "direction": "WAIT", "signal": "WAIT",
+            "status": "WAIT", "confidence": 0.0,
+            "candle_count": len(candles),
+            "required_candles": MIN_CANDLES,
+            "detail": f"Need at least {MIN_CANDLES} valid M1 candles; received {len(candles)}.",
+        }
+
+    result = _analyze(candles)
+    result["asset"] = asset
+    result["period"] = int(period)
+    result["timeframe"] = "M1" if int(period) == 60 else f"{int(period)}s"
+    return result
+
+
+def scan_all(assets, feed, engine="hybrid", top=100, include_neutral=True, period=60):
+    """Compatibility wrapper for older dashboard versions."""
+    results = []
+    for asset in list(assets or [])[:max(1, int(top))]:
+        try:
+            item = analyze_pair(asset, feed, period=period)
+        except Exception as exc:
+            item = {
+                "asset": asset, "direction": "WAIT", "signal": "WAIT",
+                "status": "WAIT", "confidence": 0.0, "detail": str(exc),
+            }
+        if include_neutral or item.get("direction") != "WAIT":
+            results.append(item)
+    results.sort(
+        key=lambda x: (x.get("direction") != "WAIT", x.get("confidence", 0)),
+        reverse=True,
+    )
+    return {
+        "engine": "30 SCANNER + 70 CONFIRMATION",
+        "period": int(period),
+        "scanned": len(results),
+        "results": results,
+    }
