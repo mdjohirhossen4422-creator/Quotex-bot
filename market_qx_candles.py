@@ -1,175 +1,143 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""
-OTCFeed REST API adapter.
-Free plan: delayed candle data.
-No Quotex auto-trading.
-"""
-
 import os
 import time
 import logging
 import requests
 
-log = logging.getLogger("OTCFeed")
-
 BASE_URL = "https://otcfeed.com"
+log = logging.getLogger("OTCFeed")
 
 
 class MarketQX:
 
-    def __init__(self, assets=None, periods=None, **kwargs):
+    def __init__(self):
         self.api_key = os.getenv("OTCFEED_API_KEY", "").strip()
-        self.assets = list(assets or [])
-        self.periods = list(periods or [60])
-
         self.session = requests.Session()
         self.session.headers.update({
-            "Authorization": f"Bearer {self.api_key}",
-            "Accept": "application/json",
-            "User-Agent": "QX-Quant-Dashboard/1.0"
+            "Accept": "application/json"
         })
 
-        self.connected = False
-        self.transport_connected = False
-        self.ticks_received = 0
-        self.last_tick = None
-        self.last_event = "NOT_CONNECTED"
-        self.last_error = None
-        self.symbols = []
-
-    def connect(self):
-        if not self.api_key:
-            self.last_error = "OTCFEED_API_KEY missing in Render Environment"
-            self.last_event = "API_KEY_MISSING"
-            return False
-
-        try:
-            response = self.session.get(
-                f"{BASE_URL}/v1/symbols",
-                timeout=25
+        if self.api_key:
+            self.session.headers["Authorization"] = (
+                "Bearer " + self.api_key
             )
 
-            response.raise_for_status()
-            data = response.json()
+        self.connected = False
+        self.last_error = None
+        self.last_success = None
+        self.symbols = []
 
-            if not isinstance(data, dict) or data.get("ok") is False:
-                raise RuntimeError("Invalid symbols response")
+    def _get(self, endpoint, params=None):
+
+        if not self.api_key:
+            raise RuntimeError("OTCFEED_API_KEY missing")
+
+        response = self.session.get(
+            BASE_URL + endpoint,
+            params=params or {},
+            timeout=20
+        )
+
+        try:
+            data = response.json()
+        except ValueError:
+            raise RuntimeError(
+                "OTCFeed returned invalid JSON: HTTP "
+                + str(response.status_code)
+            )
+
+        if response.status_code >= 400:
+            raise RuntimeError(
+                "OTCFeed HTTP " + str(response.status_code)
+            )
+
+        if not data.get("ok", False):
+            raise RuntimeError(
+                str(data.get("error", "API request failed"))
+            )
+
+        return data
+
+    def connect(self):
+
+        try:
+            data = self._get("/v1/symbols")
 
             self.symbols = data.get("symbols", [])
 
-            if not isinstance(self.symbols, list):
-                raise RuntimeError("Symbols list not found")
-
             self.connected = True
-            self.transport_connected = True
             self.last_error = None
-            self.last_event = "OTCFEED_API_CONNECTED"
+            self.last_success = int(time.time())
 
-            log.info("OTCFeed connected. Symbols: %s", len(self.symbols))
             return True
 
-        except Exception as exc:
+        except Exception as error:
+
             self.connected = False
-            self.transport_connected = False
-            self.last_error = str(exc)
-            self.last_event = "API_CONNECTION_ERROR"
+            self.last_error = str(error)
+
             log.exception("OTCFeed connection failed")
+
             return False
 
     def available_quotex_symbols(self):
+
         return [
             item.get("symbol")
             for item in self.symbols
-            if isinstance(item, dict)
-            and str(item.get("broker", "")).lower() == "quotex"
+            if str(item.get("broker", "")).lower() == "quotex"
             and item.get("symbol")
         ]
 
-    def load_history(self, asset, period=60, offset=0, limit=500):
-        if not self.connected:
-            if not self.connect():
-                return []
+    def load_history(self, symbol, limit=300):
 
-        if int(period) != 60:
-            raise ValueError("This adapter supports M1 candles only")
+        data = self._get(
+            "/v1/candles",
+            {
+                "symbol": symbol,
+                "tf": "1m",
+                "limit": limit
+            }
+        )
 
-        try:
-            response = self.session.get(
-                f"{BASE_URL}/v1/candles",
-                params={
-                    "symbol": asset,
-                    "tf": "1m",
-                    "limit": min(max(int(limit), 1), 5000)
-                },
-                timeout=30
-            )
+        candles = data.get("candles", [])
 
-            response.raise_for_status()
-            data = response.json()
+        result = []
 
-            if not isinstance(data, dict) or data.get("ok") is False:
-                raise RuntimeError(str(data))
+        for candle in candles:
 
-            candles = data.get("candles", [])
+            if candle.get("complete") is not True:
+                continue
 
-            if not isinstance(candles, list):
-                raise RuntimeError("Invalid candle response")
+            result.append({
+                "time": int(candle["time"]),
+                "open": float(candle["open"]),
+                "high": float(candle["high"]),
+                "low": float(candle["low"]),
+                "close": float(candle["close"]),
+                "volume": float(candle.get("volume", 0) or 0)
+            })
 
-            self.last_error = None
-            self.last_event = f"CANDLES_RECEIVED:{asset}"
+        self.connected = True
+        self.last_error = None
+        self.last_success = int(time.time())
 
-            valid = []
-
-            for candle in candles:
-                if not isinstance(candle, dict):
-                    continue
-
-                try:
-                    row = {
-                        "time": int(candle["time"]),
-                        "open": float(candle["open"]),
-                        "high": float(candle["high"]),
-                        "low": float(candle["low"]),
-                        "close": float(candle["close"]),
-                        "complete": candle.get("complete") is True
-                    }
-
-                    if row["complete"]:
-                        valid.append(row)
-
-                except (KeyError, TypeError, ValueError):
-                    continue
-
-            self.ticks_received += len(valid)
-            self.last_tick = int(time.time())
-
-            return valid
-
-        except Exception as exc:
-            self.last_error = str(exc)
-            self.last_event = f"CANDLE_FETCH_ERROR:{asset}"
-            log.exception("Candle fetch failed for %s", asset)
-            return []
+        return result
 
     def status(self):
+
         return {
             "connected": self.connected,
-            "transport_connected": self.transport_connected,
-            "ticks_received": self.ticks_received,
-            "last_tick": self.last_tick,
-            "last_event": self.last_event,
+            "transport_connected": self.connected,
             "last_error": self.last_error,
-            "symbols_count": len(self.symbols),
-            "data_mode": "FREE_PLAN_DELAYED_DATA"
+            "last_success": self.last_success,
+            "symbol_count": len(self.symbols),
+            "provider": "OTCFeed REST",
+            "data_delay": "15 minutes on Free plan"
         }
 
     def close(self):
+        self.session.close()
         self.connected = False
-        self.transport_connected = False
-
-        try:
-            self.session.close()
-        except Exception:
-            pass
