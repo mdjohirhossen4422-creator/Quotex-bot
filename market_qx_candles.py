@@ -1,333 +1,159 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+"""
+OTCFeed REST API adapter.
+Free plan: delayed candle data.
+No Quotex auto-trading.
+"""
+
 import os
-import json
 import time
-import threading
 import logging
+import requests
 
-try:
-    from websocket import WebSocketApp
-except ImportError:
-    WebSocketApp = None
+log = logging.getLogger("OTCFeed")
 
-HOST = "wss://ws2.market-qx.info/socket.io/?EIO=3&transport=websocket"
-ORIGIN = "https://qxbroker.com"
-
-log = logging.getLogger("MarketQX")
+BASE_URL = "https://otcfeed.com"
 
 
 class MarketQX:
 
-    def __init__(self, ssid="", host=HOST, origin=ORIGIN,
-                 verbose=True, proxy=""):
+    def __init__(self, assets=None, periods=None, **kwargs):
+        self.api_key = os.getenv("OTCFEED_API_KEY", "").strip()
+        self.assets = list(assets or [])
+        self.periods = list(periods or [60])
 
-        self.ssid = ssid or os.getenv("QX_SSID", "")
-        self.host = host
-        self.origin = origin
-        self.verbose = verbose
-        self.proxy = proxy
+        self.session = requests.Session()
+        self.session.headers.update({
+            "Authorization": f"Bearer {self.api_key}",
+            "Accept": "application/json",
+            "User-Agent": "QX-Quant-Dashboard/1.0"
+        })
 
-        self.ws = None
         self.connected = False
         self.transport_connected = False
-        self.callback = None
-
-        self._thread = None
-        self._stop = threading.Event()
-        self._ready = threading.Event()
-        self._lock = threading.RLock()
-        self._subscriptions = set()
-
         self.ticks_received = 0
         self.last_tick = None
-        self.last_event = None
+        self.last_event = "NOT_CONNECTED"
         self.last_error = None
+        self.symbols = []
 
-    def on_tick(self, callback):
-        self.callback = callback
-
-    def _send(self, message):
-
-        with self._lock:
-            ws = self.ws
-            ready = self.connected
-
-        if not ws or not ready:
+    def connect(self):
+        if not self.api_key:
+            self.last_error = "OTCFEED_API_KEY missing in Render Environment"
+            self.last_event = "API_KEY_MISSING"
             return False
 
         try:
-            ws.send(message)
+            response = self.session.get(
+                f"{BASE_URL}/v1/symbols",
+                timeout=25
+            )
+
+            response.raise_for_status()
+            data = response.json()
+
+            if not isinstance(data, dict) or data.get("ok") is False:
+                raise RuntimeError("Invalid symbols response")
+
+            self.symbols = data.get("symbols", [])
+
+            if not isinstance(self.symbols, list):
+                raise RuntimeError("Symbols list not found")
+
+            self.connected = True
+            self.transport_connected = True
+            self.last_error = None
+            self.last_event = "OTCFEED_API_CONNECTED"
+
+            log.info("OTCFeed connected. Symbols: %s", len(self.symbols))
             return True
+
         except Exception as exc:
+            self.connected = False
+            self.transport_connected = False
             self.last_error = str(exc)
-            log.warning("SEND ERROR: %s", exc)
+            self.last_event = "API_CONNECTION_ERROR"
+            log.exception("OTCFeed connection failed")
             return False
 
-    def _on_open(self, ws):
+    def available_quotex_symbols(self):
+        return [
+            item.get("symbol")
+            for item in self.symbols
+            if isinstance(item, dict)
+            and str(item.get("broker", "")).lower() == "quotex"
+            and item.get("symbol")
+        ]
 
-        self.transport_connected = True
-        log.info("WebSocket transport opened")
+    def load_history(self, asset, period=60, offset=0, limit=500):
+        if not self.connected:
+            if not self.connect():
+                return []
 
-        # Engine.IO v3 heartbeat
-        log.info("Waiting for Socket.IO namespace handshake")
-
-    def _on_message(self, ws, message):
+        if int(period) != 60:
+            raise ValueError("This adapter supports M1 candles only")
 
         try:
-
-            if message == "2":
-                ws.send("3")
-                return
-
-            if message.startswith("0"):
-
-                # Engine.IO open packet
-                log.info("Engine.IO handshake received")
-
-                ws.send("40")
-                return
-
-            if message == "40" or message.startswith("40{"):
-
-                self.connected = True
-                self._ready.set()
-
-                log.info("Socket.IO namespace connected")
-
-                if self.ssid:
-                    auth = [
-                        "authorization",
-                        {"session": self.ssid}
-                    ]
-
-                    self._send("42" + json.dumps(auth))
-
-                # Re-request subscriptions after reconnect.
-                for asset, period in list(self._subscriptions):
-                    self._send_subscription(asset, period)
-
-                return
-
-            if message.startswith("41"):
-                self.connected = False
-                log.warning("Socket.IO namespace disconnected")
-                return
-
-            if not message.startswith("42"):
-                return
-
-            payload = json.loads(message[2:])
-
-            if not isinstance(payload, list) or len(payload) < 2:
-                return
-
-            event, data = payload[0], payload[1]
-            self.last_event = str(event)
-
-            if event not in (
-                "updateStream",
-                "tick",
-                "priceUpdate"
-            ):
-
-                if self.verbose:
-                    log.debug("Other Socket.IO event: %s", event)
-
-                return
-
-            self._parse_tick(data)
-
-        except Exception as exc:
-
-            self.last_error = str(exc)
-
-            if self.verbose:
-                log.exception("MESSAGE ERROR: %s", exc)
-
-    def _parse_tick(self, data):
-
-        if isinstance(data, dict):
-
-            asset = (
-                data.get("asset")
-                or data.get("symbol")
-                or data.get("active")
+            response = self.session.get(
+                f"{BASE_URL}/v1/candles",
+                params={
+                    "symbol": asset,
+                    "tf": "1m",
+                    "limit": min(max(int(limit), 1), 5000)
+                },
+                timeout=30
             )
 
-            price = (
-                data.get("price")
-                or data.get("value")
-                or data.get("close")
-            )
+            response.raise_for_status()
+            data = response.json()
 
-            timestamp = (
-                data.get("time")
-                or data.get("timestamp")
-                or time.time()
-            )
+            if not isinstance(data, dict) or data.get("ok") is False:
+                raise RuntimeError(str(data))
 
-            direction = data.get("direction", 0)
+            candles = data.get("candles", [])
 
-        elif isinstance(data, list) and len(data) >= 2:
+            if not isinstance(candles, list):
+                raise RuntimeError("Invalid candle response")
 
-            asset = data[0]
-            price = data[1]
-            timestamp = data[2] if len(data) > 2 else time.time()
-            direction = 0
+            self.last_error = None
+            self.last_event = f"CANDLES_RECEIVED:{asset}"
 
-        else:
-            return
+            valid = []
 
-        if not asset or price is None:
-            return
-
-        price = float(price)
-
-        if price <= 0:
-            return
-
-        timestamp = float(timestamp)
-
-        if timestamp > 10**12:
-            timestamp /= 1000
-
-        self.ticks_received += 1
-        self.last_tick = time.time()
-
-        if self.callback:
-            self.callback(
-                str(asset),
-                timestamp,
-                price,
-                direction
-            )
-
-        if self.ticks_received == 1:
-            log.info("FIRST LIVE TICK: %s %.8f", asset, price)
-
-        elif self.ticks_received % 100 == 0:
-            log.info("LIVE TICKS RECEIVED: %s", self.ticks_received)
-
-    def _on_error(self, ws, error):
-
-        self.last_error = str(error)
-        log.error("WEBSOCKET ERROR: %s", error)
-
-    def _on_close(self, ws, code, reason):
-
-        self.connected = False
-        self.transport_connected = False
-        self._ready.clear()
-
-        log.warning("WEBSOCKET CLOSED: %s %s", code, reason)
-
-    def connect(self, wait_instruments=45):
-
-        if WebSocketApp is None:
-            raise RuntimeError(
-                "websocket-client missing. Install requirements."
-            )
-
-        self._stop.clear()
-
-        def runner():
-
-            while not self._stop.is_set():
-
-                try:
-
-                    self.ws = WebSocketApp(
-                        self.host,
-                        header=[
-                            "Origin: " + self.origin,
-                            "User-Agent: Mozilla/5.0"
-                        ],
-                        on_open=self._on_open,
-                        on_message=self._on_message,
-                        on_error=self._on_error,
-                        on_close=self._on_close
-                    )
-
-                    options = {
-                        "ping_interval": 0
-                    }
-
-                    if self.proxy:
-                        options["http_proxy_host"] = self.proxy
-
-                    self.ws.run_forever(**options)
-
-                except Exception as exc:
-
-                    self.last_error = str(exc)
-                    log.exception("WEBSOCKET RUN ERROR")
-
-                self.connected = False
-                self.transport_connected = False
-                self._ready.clear()
-
-                if not self._stop.wait(5):
+            for candle in candles:
+                if not isinstance(candle, dict):
                     continue
 
-        self._thread = threading.Thread(
-            target=runner,
-            daemon=True
-        )
+                try:
+                    row = {
+                        "time": int(candle["time"]),
+                        "open": float(candle["open"]),
+                        "high": float(candle["high"]),
+                        "low": float(candle["low"]),
+                        "close": float(candle["close"]),
+                        "complete": candle.get("complete") is True
+                    }
 
-        self._thread.start()
+                    if row["complete"]:
+                        valid.append(row)
 
-        self._ready.wait(timeout=float(wait_instruments))
+                except (KeyError, TypeError, ValueError):
+                    continue
 
-        if not self.connected:
-            log.warning(
-                "Socket.IO connection not confirmed within timeout"
-            )
+            self.ticks_received += len(valid)
+            self.last_tick = int(time.time())
 
-        return self
+            return valid
 
-    def _send_subscription(self, asset, period):
-
-        message = "42" + json.dumps([
-            "sub",
-            {
-                "asset": str(asset),
-                "period": int(period)
-            }
-        ])
-
-        return self._send(message)
-
-    def follow(self, asset, period=60):
-
-        key = (str(asset), int(period))
-
-        self._subscriptions.add(key)
-
-        if not self.connected:
-            log.warning("SUBSCRIPTION PENDING: %s", asset)
-            return False
-
-        result = self._send_subscription(asset, period)
-
-        log.info(
-            "SUBSCRIPTION REQUEST: %s M1 sent=%s",
-            asset,
-            result
-        )
-
-        return result
-
-    def load_history(self, asset, period=60, offset=0):
-        log.warning(
-            "Historical data protocol not verified for %s",
-            asset
-        )
-        return []
+        except Exception as exc:
+            self.last_error = str(exc)
+            self.last_event = f"CANDLE_FETCH_ERROR:{asset}"
+            log.exception("Candle fetch failed for %s", asset)
+            return []
 
     def status(self):
-
         return {
             "connected": self.connected,
             "transport_connected": self.transport_connected,
@@ -335,17 +161,15 @@ class MarketQX:
             "last_tick": self.last_tick,
             "last_event": self.last_event,
             "last_error": self.last_error,
-            "subscriptions": list(self._subscriptions)
+            "symbols_count": len(self.symbols),
+            "data_mode": "FREE_PLAN_DELAYED_DATA"
         }
 
     def close(self):
-
-        self._stop.set()
         self.connected = False
         self.transport_connected = False
 
-        if self.ws:
-            try:
-                self.ws.close()
-            except Exception:
-                pass
+        try:
+            self.session.close()
+        except Exception:
+            pass
