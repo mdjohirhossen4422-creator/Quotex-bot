@@ -6,19 +6,24 @@ import time
 import sqlite3
 import threading
 import logging
-from collections import defaultdict
 
 from market_qx_candles import MarketQX
 
 DB_PATH = os.getenv("CANDLE_DB", "data/candles.db")
-TARGET_PAIRS = ("USDBDT_otc", "AUDCHF_otc")
-PERIODS = [60]
 
-logging.basicConfig(level=logging.INFO)
+# আপাতত আগের দুটি OTC pair রাখা হয়েছে।
+TARGET_PAIRS = (
+    "USDBDT_otc",
+    "AUDCHF_otc",
+)
+
+PERIODS = (60,)
+
 log = logging.getLogger("CandleStore")
 
 
 class CandleStore:
+
     def __init__(self, path=DB_PATH):
         self.path = path
         self.lock = threading.RLock()
@@ -26,7 +31,9 @@ class CandleStore:
         self._initialize()
 
     def _connect(self):
-        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        folder = os.path.dirname(self.path) or "."
+        os.makedirs(folder, exist_ok=True)
+
         con = sqlite3.connect(self.path, timeout=30)
         con.execute("PRAGMA journal_mode=WAL")
         return con
@@ -46,18 +53,18 @@ class CandleStore:
                     PRIMARY KEY(asset, period, timestamp)
                 )
             """)
-            con.commit()
 
     def add_tick(self, asset, timestamp, price):
         asset = str(asset)
         timestamp = int(float(timestamp))
         price = float(price)
 
-        if not asset.endswith("_otc"):
+        if not asset.endswith("_otc") or price <= 0:
             return
 
         with self.lock:
             for period in PERIODS:
+
                 bucket = timestamp - (timestamp % period)
                 key = (asset, period)
                 candle = self.current.get(key)
@@ -74,12 +81,18 @@ class CandleStore:
                     continue
 
                 if bucket == candle["timestamp"]:
-                    candle["high"] = max(candle["high"], price)
-                    candle["low"] = min(candle["low"], price)
+                    candle["high"] = max(
+                        candle["high"], price
+                    )
+                    candle["low"] = min(
+                        candle["low"], price
+                    )
                     candle["close"] = price
                     candle["volume"] += 1
+
                 elif bucket > candle["timestamp"]:
                     self._save(asset, period, candle)
+
                     self.current[key] = {
                         "timestamp": bucket,
                         "open": price,
@@ -89,27 +102,40 @@ class CandleStore:
                         "volume": 1
                     }
 
-    def _save(self, asset, period, c):
+    def _save(self, asset, period, candle):
         with self._connect() as con:
             con.execute("""
                 INSERT OR REPLACE INTO candles
-                (asset, period, timestamp, open, high, low, close, volume)
+                (
+                    asset, period, timestamp,
+                    open, high, low, close, volume
+                )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """, (
-                asset, period, c["timestamp"],
-                c["open"], c["high"], c["low"],
-                c["close"], c["volume"]
+                asset,
+                period,
+                candle["timestamp"],
+                candle["open"],
+                candle["high"],
+                candle["low"],
+                candle["close"],
+                candle["volume"]
             ))
-            con.commit()
 
-    def get_candles(self, asset, period=60, limit=300,
-                    completed_only=True):
+    def get_candles(
+        self,
+        asset,
+        period=60,
+        limit=300,
+        completed_only=True
+    ):
         with self._connect() as con:
             rows = con.execute("""
                 SELECT timestamp, open, high, low, close, volume
                 FROM candles
                 WHERE asset=? AND period=?
-                ORDER BY timestamp DESC LIMIT ?
+                ORDER BY timestamp DESC
+                LIMIT ?
             """, (asset, period, limit)).fetchall()
 
         rows.reverse()
@@ -117,35 +143,60 @@ class CandleStore:
 
         if not completed_only:
             with self.lock:
-                c = self.current.get((asset, period))
-                if c:
+                candle = self.current.get((asset, period))
+
+                if candle:
+                    result = [
+                        row for row in result
+                        if int(row[0]) != candle["timestamp"]
+                    ]
+
                     result.append((
-                        c["timestamp"], c["open"], c["high"],
-                        c["low"], c["close"], c["volume"]
+                        candle["timestamp"],
+                        candle["open"],
+                        candle["high"],
+                        candle["low"],
+                        candle["close"],
+                        candle["volume"]
                     ))
-        return result
+
+        return result[-limit:]
+
+    def current_candle(self, asset, period=60):
+        with self.lock:
+            candle = self.current.get((asset, period))
+            return dict(candle) if candle else None
 
     def count(self):
         with self._connect() as con:
             row = con.execute(
                 "SELECT COUNT(*) FROM candles"
             ).fetchone()
+
         return int(row[0])
 
     def total_ticks(self):
         with self.lock:
             return sum(
-                c["volume"] for c in self.current.values()
+                candle["volume"]
+                for candle in self.current.values()
             )
 
 
 class MultiFeed:
-    def __init__(self, assets=None, periods=None,
-                 wait_instruments=75, verbose=True):
+
+    def __init__(
+        self,
+        assets=None,
+        periods=None,
+        wait_instruments=45,
+        verbose=True
+    ):
         self.assets = list(assets or TARGET_PAIRS)
         self.periods = list(periods or PERIODS)
         self.wait_instruments = wait_instruments
         self.verbose = verbose
+
         self.store = None
         self.client = None
         self.thread = None
@@ -154,48 +205,73 @@ class MultiFeed:
 
     def start(self, store):
         self.store = store
+
         if self.running:
             return
+
         self.running = True
+
         self.thread = threading.Thread(
-            target=self._worker, daemon=True
+            target=self._worker,
+            daemon=True
         )
         self.thread.start()
 
-    def _on_tick(self, asset, ts, price, direction=0):
+    def _on_tick(self, asset, timestamp, price, direction=0):
         if self.store:
-            self.store.add_tick(asset, ts, price)
+            self.store.add_tick(asset, timestamp, price)
 
     def _worker(self):
+
         while self.running:
+
             try:
                 self.client = MarketQX(
                     ssid=os.getenv("QX_SSID", ""),
                     verbose=self.verbose
                 )
+
                 self.client.on_tick(self._on_tick)
+
                 self.client.connect(
                     wait_instruments=self.wait_instruments
                 )
-                self.connected = self.client.connected
 
-                if not self.connected:
-                    raise RuntimeError("MarketQX connection failed")
+                if not self.client.connected:
+                    raise RuntimeError(
+                        "MarketQX WebSocket did not connect"
+                    )
+
+                self.connected = True
 
                 for asset in self.assets:
                     for period in self.periods:
                         self.client.follow(asset, period)
 
-                while self.running and self.client.connected:
+                log.info(
+                    "Feed connected. Subscriptions requested: %s",
+                    self.assets
+                )
+
+                while (
+                    self.running
+                    and self.client
+                    and self.client.connected
+                ):
                     time.sleep(1)
 
             except Exception as exc:
-                log.exception("Feed error: %s", exc)
-                self.connected = False
+                log.exception("Market feed error: %s", exc)
 
             finally:
+                self.connected = False
+
                 if self.client:
-                    self.client.close()
+                    try:
+                        self.client.close()
+                    except Exception:
+                        pass
+
                 self.client = None
 
             if self.running:
@@ -203,5 +279,7 @@ class MultiFeed:
 
     def stop(self):
         self.running = False
+        self.connected = False
+
         if self.client:
             self.client.close()
