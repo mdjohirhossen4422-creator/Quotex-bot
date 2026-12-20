@@ -1,2 +1,2 @@
 Flask
-websocket-client
+requests
