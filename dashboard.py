@@ -12,6 +12,7 @@ from flask import Flask, jsonify, render_template_string
 from candle_store import CandleStore, MultiFeed, TARGET_PAIRS
 from scan import analyze_pair
 
+
 logging.basicConfig(level=logging.INFO)
 
 log = logging.getLogger("QXDashboard")
@@ -25,7 +26,6 @@ store = CandleStore()
 feed = MultiFeed(
     assets=TARGET_PAIRS,
     periods=[60],
-    wait_instruments=45,
     verbose=True
 )
 
@@ -46,8 +46,9 @@ state = {
     "last_scan": None,
     "message": "STARTING FEED",
     "pairs": {},
-    "history": deque(maxlen=50)
+    "history": deque(maxlen=60)
 }
+
 
 for pair in TARGET_PAIRS:
 
@@ -57,32 +58,9 @@ for pair in TARGET_PAIRS:
         "candles": 0,
         "scanner_votes": 0,
         "confirmation_votes": 0,
-        "rsi": 0,
-        "reasons": ["Waiting for live candles"]
+        "rsi": 50,
+        "reasons": ["Waiting for candle data"]
     }
-
-
-def candle_status():
-
-    result = {}
-
-    for pair in TARGET_PAIRS:
-
-        completed = store.get_candles(
-            pair, 60, 300, completed_only=True
-        )
-
-        current = store.current_candle(pair, 60)
-
-        result[pair] = {
-            "completed": len(completed),
-            "current": current,
-            "count": len(completed) + (
-                1 if current else 0
-            )
-        }
-
-    return result
 
 
 def perform_scan():
@@ -93,6 +71,7 @@ def perform_scan():
     try:
 
         with lock:
+
             state["busy"] = True
             state["message"] = "SCANNING MARKET"
 
@@ -101,10 +80,12 @@ def perform_scan():
         for pair in TARGET_PAIRS:
 
             candles = store.get_candles(
-                pair, 60, 300, completed_only=True
+                pair,
+                60,
+                300,
+                completed_only=True
             )
 
-            # Never request a signal without 8 closed candles.
             if len(candles) < 8:
 
                 results[pair] = {
@@ -117,47 +98,24 @@ def perform_scan():
                     "scanner_down": 0,
                     "confirmation_up": 0,
                     "confirmation_down": 0,
-                    "rsi": 0,
+                    "rsi": 50,
                     "reasons": [
                         "Need 8 completed candles; have "
                         + str(len(candles))
                     ]
                 }
 
-                continue
+            else:
 
-            analysis = analyze_pair(pair, store) or {}
-
-            signal = str(
-                analysis.get("signal", "WAIT")
-            ).upper()
-
-            if signal not in ("UP", "DOWN"):
-                signal = "WAIT"
-
-            results[pair] = {
-                "signal": signal,
-                "confidence": analysis.get("confidence", 0),
-                "candles": analysis.get("candles", len(candles)),
-                "scanner_votes": analysis.get("scanner_votes", 0),
-                "confirmation_votes": analysis.get(
-                    "confirmation_votes", 0
-                ),
-                "scanner_up": analysis.get("scanner_up", 0),
-                "scanner_down": analysis.get("scanner_down", 0),
-                "confirmation_up": analysis.get(
-                    "confirmation_up", 0
-                ),
-                "confirmation_down": analysis.get(
-                    "confirmation_down", 0
-                ),
-                "rsi": analysis.get("rsi", 0),
-                "reasons": analysis.get("reasons", [])
-            }
+                results[pair] = analyze_pair(
+                    pair,
+                    store
+                )
 
         with lock:
 
             state["pairs"].update(results)
+
             state["last_scan"] = int(time.time())
 
             state["history"].appendleft({
@@ -173,10 +131,13 @@ def perform_scan():
 
             state["message"] = "SCAN COMPLETE"
 
-    except Exception as exc:
+    except Exception as error:
 
         with lock:
-            state["message"] = "SCAN ERROR: " + str(exc)
+
+            state["message"] = (
+                "SCAN ERROR: " + str(error)
+            )
 
         log.exception("SCAN ERROR")
 
@@ -192,7 +153,8 @@ def scan_worker():
 
     while True:
 
-        scan_event.wait(timeout=5)
+        scan_event.wait(timeout=30)
+
         scan_event.clear()
 
         perform_scan()
@@ -205,15 +167,17 @@ def connection_worker():
         with lock:
 
             state["connection"] = (
-                "CONNECTED" if feed.connected
+                "CONNECTED"
+                if feed.connected
                 else "CONNECTING"
             )
 
-        time.sleep(2)
+        time.sleep(3)
 
 
 @app.route("/")
 def home():
+
     return render_template_string(HTML)
 
 
@@ -234,29 +198,41 @@ def api_state():
         result = dict(state)
 
         result["history"] = list(state["history"])
-
         result["pairs"] = dict(state["pairs"])
 
-        result["candle_status"] = candle_status()
+    result["connection"] = (
+        "CONNECTED"
+        if feed.connected
+        else "CONNECTING"
+    )
 
-        result["connection"] = (
-            "CONNECTED" if feed.connected
-            else "CONNECTING"
-        )
+    result["database_candles"] = store.count()
+    result["ticks"] = store.total_ticks()
 
-        result["database_candles"] = store.count()
-        result["ticks"] = store.total_ticks()
-
-        result["chart_data"] = {
-            pair: store.get_candles(
-                pair, 60, 24, completed_only=False
+    result["candle_status"] = {
+        pair: {
+            "completed": len(
+                store.get_candles(pair, 60, 300)
+            ),
+            "current": None,
+            "count": len(
+                store.get_candles(pair, 60, 300)
             )
-            for pair in TARGET_PAIRS
         }
+        for pair in TARGET_PAIRS
+    }
 
-        result["feed_diagnostics"] = feed.status()
+    result["chart_data"] = {
+        pair: store.get_candles(
+            pair, 60, 24,
+            completed_only=False
+        )
+        for pair in TARGET_PAIRS
+    }
 
-        return jsonify(result)
+    result["feed_diagnostics"] = feed.status()
+
+    return jsonify(result)
 
 
 @app.route("/api/scan", methods=["POST"])
@@ -281,276 +257,285 @@ HTML = r"""
 <!DOCTYPE html>
 <html>
 <head>
-<meta name="viewport" content="width=device-width, initial-scale=1">
+
+<meta name="viewport"
+content="width=device-width, initial-scale=1">
+
 <title>QX QUANT 100 AI ULTRA</title>
 
 <style>
-*{box-sizing:border-box}
-body{
- margin:0;padding:12px;background:#07101e;
- color:#eaf2ff;font-family:Arial,sans-serif
+
+* {
+    box-sizing: border-box;
 }
-.wrap{max-width:850px;margin:auto}
-.head,.card{
- background:#101d30;border:1px solid #263b58;
- border-radius:17px;padding:16px;margin-bottom:13px
+
+body {
+    margin: 0;
+    background: #08111f;
+    color: #edf4ff;
+    font-family: Arial, sans-serif;
 }
-h1{font-size:22px;margin:0 0 8px}
-.small,.muted{color:#9db2ce;font-size:12px}
-.pill{
- display:inline-block;background:#183a35;color:#66edb5;
- border-radius:20px;padding:7px 10px;font-size:11px;margin:5px
+
+.wrap {
+    max-width: 850px;
+    margin: auto;
+    padding: 16px;
 }
-.start{
- width:100%;border:0;border-radius:15px;padding:19px;
- background:linear-gradient(90deg,#087b57,#12b981);
- color:white;font-size:20px;font-weight:900;margin-bottom:13px
+
+.top {
+    padding: 18px;
+    border: 1px solid #26364d;
+    border-radius: 16px;
+    background: #101d30;
 }
-.start:disabled{opacity:.6}
-.pair{font-size:17px;font-weight:bold}
-.row{display:flex;justify-content:space-between;align-items:center;gap:8px}
-.signal{
- text-align:center;font-size:48px;font-weight:900;
- padding:15px;border-radius:13px;margin:13px 0
+
+h1 {
+    font-size: 23px;
+    margin: 0 0 8px;
 }
-.UP{background:#103d2c;color:#4af0a3}
-.DOWN{background:#4b1925;color:#ff7589}
-.WAIT{background:#423819;color:#ffdc73}
-.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
-.metric{background:#091423;padding:11px 5px;border-radius:10px;text-align:center}
-.metric small{display:block;color:#92a9c8;font-size:10px}
-.metric b{display:block;font-size:17px;margin-top:6px}
-.chart{
- height:110px;display:flex;align-items:stretch;gap:5px;
- padding:8px 0;border-bottom:1px solid #354861;overflow:hidden
+
+.muted {
+    color: #9eb0c9;
+    font-size: 13px;
 }
-.candle{height:90px;width:10px;min-width:10px;position:relative}
-.wick{position:absolute;left:4px;width:2px}
-.body{position:absolute;left:1px;width:8px;border-radius:2px}
-.green{background:#25d99a}
-.red{background:#ff667a}
-.bar{height:7px;background:#263951;border-radius:8px;overflow:hidden}
-.bar span{display:block;height:100%;background:#19c98e}
-.timer{font-size:25px;color:#5be0ac;font-weight:bold}
-.history{font-size:12px;color:#a9bdd8;line-height:1.8;overflow-wrap:anywhere}
-@media(max-width:420px){
- body{padding:8px}
- .signal{font-size:42px}
- .metric b{font-size:15px}
+
+.pill {
+    display: inline-block;
+    padding: 6px 10px;
+    border-radius: 20px;
+    background: #26364d;
+    margin: 5px 4px 0 0;
+    font-size: 12px;
 }
+
+.grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+    margin-top: 14px;
+}
+
+.card {
+    background: #101d30;
+    border: 1px solid #26364d;
+    border-radius: 16px;
+    padding: 16px;
+}
+
+.pair {
+    font-size: 15px;
+    color: #a9bbd3;
+}
+
+.signal {
+    font-size: 40px;
+    font-weight: 900;
+    margin: 14px 0;
+}
+
+.UP {
+    color: #39e28d;
+}
+
+.DOWN {
+    color: #ff6579;
+}
+
+.WAIT {
+    color: #ffd166;
+}
+
+button {
+    width: 100%;
+    padding: 16px;
+    border: 0;
+    border-radius: 12px;
+    background: #2376ee;
+    color: white;
+    font-weight: bold;
+    font-size: 17px;
+    margin-top: 14px;
+}
+
+.small {
+    font-size: 13px;
+    color: #a9bbd3;
+    line-height: 1.7;
+}
+
+@media(max-width:520px) {
+
+    .grid {
+        grid-template-columns: 1fr;
+    }
+
+    .signal {
+        font-size: 44px;
+    }
+
+}
+
 </style>
+
 </head>
 
 <body>
+
 <div class="wrap">
 
-<div class="head">
-<h1>⚡ QX QUANT 100 AI ULTRA</h1>
-<div class="muted">30 SCANNER + 70 CONFIRMATION • OTC M1</div>
-<span class="pill" id="connection">CONNECTING</span>
-<span class="pill">AUTO CANDLE ON</span>
+<div class="top">
+
+<h1>QX QUANT 100 AI ULTRA</h1>
+
+<div class="muted">
+M1 OTC • 30 SCANNER + 70 CONFIRMATION
 </div>
 
-<button class="start" id="start" onclick="startScan()">
+<span class="pill" id="conn">
+CONNECTING
+</span>
+
+<span class="pill">
+AUTO CANDLE ON
+</span>
+
+<span class="pill">
+SIGNAL ONLY
+</span>
+
+<button onclick="scanNow()">
 ⭐ START / GENERATE
 </button>
 
-<div id="pairs"></div>
-
-<div class="card">
-<b>📊 AUTO CANDLE CONTROL</b>
-<p class="small">Timeframe: M1 • Signal requires 8 completed candles</p>
-<div class="row">
-<span class="small">Next candle closes in</span>
-<b class="timer" id="timer">--:--</b>
-</div>
-<p class="small" id="dbcount">Database candles: 0</p>
+<div class="small" id="msg">
+Starting feed...
 </div>
 
-<div class="card">
-<b>ENGINE STATUS</b>
-<p class="small">30 scanner checks + 70 confirmation checks</p>
-<div class="bar"><span style="width:100%"></span></div>
-<p class="small" id="message">Starting...</p>
 </div>
 
-<div class="card">
+<div class="grid" id="pairs"></div>
+
+<div class="card" style="margin-top:12px">
+
 <b>FEED DIAGNOSTICS</b>
-<pre class="small" id="diagnostics" style="white-space:pre-wrap;overflow-wrap:anywhere">Waiting...</pre>
+
+<div class="small" id="diag">
+Loading...
 </div>
 
-<div class="card">
-<b>RECENT SIGNAL HISTORY</b>
-<div id="history" class="history">No scan yet</div>
 </div>
 
-<div class="small" style="text-align:center;padding:12px">
-SIGNAL ONLY • NO AUTOMATIC TRADING
-<br>Confidence is a technical score, not a win probability.
+<div class="small" style="padding:14px">
+
+Signals are technical estimates, not guarantees.
+OTCFeed Free data may be delayed by 15 minutes.
+
 </div>
 
 </div>
 
 <script>
-const pairs = __PAIRS__;
 
-function drawChart(data){
+async function refresh() {
 
- if(!data || !data.length)
-  return '<p class="small">Waiting for live candle ticks...</p>';
+    try {
 
- const arr=data.slice(-24);
- const hi=Math.max(...arr.map(x=>Number(x[2])));
- const lo=Math.min(...arr.map(x=>Number(x[3])));
- const span=Math.max(hi-lo,1e-10);
+        const response = await fetch("/api/state");
 
- return '<div class="chart">'+arr.map(x=>{
+        const s = await response.json();
 
-  const o=Number(x[1]),h=Number(x[2]);
-  const l=Number(x[3]),c=Number(x[4]);
-  const cls=c>=o?'green':'red';
+        document.getElementById("conn").textContent =
+            s.connection;
 
-  return `
-   <div class="candle">
-    <div class="wick ${cls}"
-     style="top:${(h-hi)/span*75+5}%;
-     height:${Math.max(5,(h-l)/span*75)}%">
-    </div>
-    <div class="body ${cls}"
-     style="top:${(h-Math.max(o,c))/span*75+5}%;
-     height:${Math.max(5,Math.abs(c-o)/span*75)}%">
-    </div>
-   </div>`;
- }).join('')+'</div>';
+        document.getElementById("msg").textContent =
+            s.message +
+            " • Candles: " +
+            s.database_candles;
+
+        const root = document.getElementById("pairs");
+
+        root.innerHTML = "";
+
+        Object.keys(s.pairs).forEach(pair => {
+
+            const d = s.pairs[pair];
+
+            const el = document.createElement("div");
+
+            el.className = "card";
+
+            el.innerHTML = `
+                <div class="pair">${pair}</div>
+
+                <div class="signal ${d.signal}">
+                    ${d.signal}
+                </div>
+
+                <div class="small">
+                    Confidence: ${d.confidence}%<br>
+                    Candles: ${d.candles}<br>
+                    Scanner UP/DOWN:
+                    ${d.scanner_up || 0}/
+                    ${d.scanner_down || 0}<br>
+                    Confirmation UP/DOWN:
+                    ${d.confirmation_up || 0}/
+                    ${d.confirmation_down || 0}<br>
+                    RSI: ${d.rsi ?? 50}
+                </div>
+
+                <hr style="border-color:#26364d">
+
+                <div class="small">
+                    ${(d.reasons || []).join("<br>")}
+                </div>
+            `;
+
+            root.appendChild(el);
+
+        });
+
+        const f = s.feed_diagnostics || {};
+
+        document.getElementById("diag").textContent =
+            "Provider: " + (f.provider || "—") +
+            " | Poll: " + (f.poll_seconds || "—") +
+            " sec | Error: " + (f.last_error || "None");
+
+    }
+
+    catch(error) {
+
+        document.getElementById("msg").textContent =
+            "Dashboard error: " + error;
+
+    }
+
 }
 
-function render(s){
 
- document.getElementById('connection').textContent=s.connection;
- document.getElementById('message').textContent=s.message;
+async function scanNow() {
 
- document.getElementById('dbcount').textContent=
-  'Saved candles: '+s.database_candles+
-  ' • Total ticks: '+s.ticks;
+    document.getElementById("msg").textContent =
+        "Scan requested...";
 
- let html='';
+    await fetch("/api/scan", {
+        method: "POST"
+    });
 
- for(const pair of pairs){
+    refresh();
 
-  const p=s.pairs[pair]||{};
-  const cs=s.candle_status?.[pair]||{};
-  const sig=p.signal||'WAIT';
-  const n=cs.completed||0;
-
-  html+=`
-   <div class="card">
-    <div class="row">
-     <b class="pair">${pair}</b>
-     <span class="pill">M1 OTC</span>
-    </div>
-
-    <div class="signal ${sig}">${sig}</div>
-
-    <div class="metrics">
-     <div class="metric">
-      <small>CONFIDENCE</small>
-      <b>${p.confidence||0}%</b>
-     </div>
-     <div class="metric">
-      <small>COMPLETED CANDLES</small>
-      <b>${n}/8</b>
-     </div>
-     <div class="metric">
-      <small>RSI</small>
-      <b>${p.rsi||'--'}</b>
-     </div>
-    </div>
-
-    ${drawChart(s.chart_data?.[pair])}
-
-    <p class="small">Scanner: ${p.scanner_votes||0}/30</p>
-    <p class="small">Confirmation: ${p.confirmation_votes||0}/70</p>
-    <p class="small">${(p.reasons||[]).join(' • ')}</p>
-   </div>`;
- }
-
- document.getElementById('pairs').innerHTML=html;
-
- document.getElementById('history').innerHTML=
-  (s.history||[]).slice(0,8).map(x=>
-   x.time+' — '+Object.entries(x.results||{}).map(
-    ([k,v])=>k+': '+v.signal
-   ).join(' | ')
-  ).join('<br>')||'No scan yet';
-
- const f=s.feed_diagnostics||{};
- const c=f.client||{};
-
- document.getElementById('diagnostics').textContent=
-  'Transport: '+(c.transport_connected?'OPEN':'CLOSED')+
-  '\nSocket.IO: '+(c.connected?'CONNECTED':'NOT CONNECTED')+
-  '\nFeed ticks: '+(c.ticks_received||0)+
-  '\nLast event: '+(c.last_event||'None')+
-  '\nLast feed error: '+(c.last_error||'None')+
-  '\nFeed error: '+(f.last_error||'None');
 }
 
-async function refresh(){
-
- try{
-
-  const response=await fetch('/api/state');
-  if(!response.ok) throw new Error('HTTP '+response.status);
-
-  const data=await response.json();
-  render(data);
-
-  const remaining=60-(Math.floor(Date.now()/1000)%60);
-
-  document.getElementById('timer').textContent=
-   '00:'+String(remaining).padStart(2,'0');
-
- }catch(error){
-
-  document.getElementById('message').textContent=
-   'Dashboard connection error: '+error.message;
- }
-}
-
-async function startScan(){
-
- const button=document.getElementById('start');
-
- button.disabled=true;
- button.textContent='SCANNING...';
-
- try{
-
-  const response=await fetch('/api/scan',{method:'POST'});
-  const data=await response.json();
-
-  if(!response.ok)
-   throw new Error(data.message||'Scan failed');
-
- }catch(error){
-
-  document.getElementById('message').textContent=error.message;
-
- }finally{
-
-  setTimeout(()=>{
-   button.disabled=false;
-   button.textContent='⭐ START / GENERATE';
-  },2000);
- }
-}
 
 refresh();
-setInterval(refresh,2000);
+
+setInterval(refresh, 5000);
+
 </script>
+
 </body>
 </html>
-""".replace("__PAIRS__", repr(list(TARGET_PAIRS)))
+"""
 
 
 _services_started = False
