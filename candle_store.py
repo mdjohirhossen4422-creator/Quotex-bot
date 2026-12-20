@@ -1,12 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""
-QX QUANT - OTCFeed Candle Store
-M1 completed candles, SQLite storage.
-Free OTCFeed data is delayed.
-"""
-
 import os
 import time
 import sqlite3
@@ -31,12 +25,12 @@ class CandleStore:
 
     def __init__(self, db_path=None):
         self.db_path = db_path or DB_PATH
+        self.lock = threading.RLock()
 
         folder = os.path.dirname(self.db_path)
         if folder:
             os.makedirs(folder, exist_ok=True)
 
-        self.lock = threading.RLock()
         self._init_db()
 
     def _connect(self):
@@ -66,11 +60,6 @@ class CandleStore:
             """)
 
             conn.execute("""
-                CREATE INDEX IF NOT EXISTS idx_candles_lookup
-                ON candles(symbol, period, timestamp)
-            """)
-
-            conn.execute("""
                 CREATE TABLE IF NOT EXISTS feed_stats (
                     id INTEGER PRIMARY KEY CHECK(id=1),
                     fetched_candles INTEGER DEFAULT 0,
@@ -89,7 +78,10 @@ class CandleStore:
             if candle.get("complete") is not True:
                 return False
 
-            timestamp = int(candle.get("time", candle.get("timestamp")))
+            timestamp = int(
+                candle.get("time", candle.get("timestamp"))
+            )
+
             op = float(candle["open"])
             hi = float(candle["high"])
             lo = float(candle["low"])
@@ -112,13 +104,8 @@ class CandleStore:
                          low, close, volume, complete)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
                     """, (
-                        asset,
-                        int(period),
-                        timestamp,
-                        op,
-                        hi,
-                        lo,
-                        cl,
+                        asset, int(period), timestamp,
+                        op, hi, lo, cl,
                         float(candle.get("volume", 0) or 0)
                     ))
 
@@ -135,14 +122,10 @@ class CandleStore:
             return inserted
 
         except Exception:
-            log.exception("Could not save candle: %s", asset)
+            log.exception("Candle save failed: %s", asset)
             return False
 
     def add_tick(self, asset, price, timestamp=None, period=60):
-        """
-        Compatibility method.
-        OTCFeed supplies completed OHLC candles, not live ticks.
-        """
         return False
 
     def get_candles(
@@ -179,29 +162,21 @@ class CandleStore:
             return []
 
     def current_candle(self, asset, period=60):
-        # Free API does not provide a reliable live forming candle.
         return None
 
     def count(self):
-        try:
-            with self._connect() as conn:
-                row = conn.execute(
-                    "SELECT COUNT(*) FROM candles WHERE complete=1"
-                ).fetchone()
-            return int(row[0] or 0)
-        except Exception:
-            return 0
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM candles WHERE complete=1"
+            ).fetchone()
+        return int(row[0] or 0)
 
     def total_ticks(self):
-        # Compatibility name used by the existing dashboard.
-        try:
-            with self._connect() as conn:
-                row = conn.execute(
-                    "SELECT fetched_candles FROM feed_stats WHERE id=1"
-                ).fetchone()
-            return int(row[0] or 0)
-        except Exception:
-            return 0
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT fetched_candles FROM feed_stats WHERE id=1"
+            ).fetchone()
+        return int(row[0] or 0)
 
     def diagnostics(self):
         result = {}
@@ -230,7 +205,7 @@ class MultiFeed:
     ):
         self.assets = list(assets or TARGET_PAIRS)
         self.periods = list(periods or [60])
-        self.store = store or CandleStore()
+        self.store = store
 
         self.poll_seconds = max(
             120,
@@ -238,8 +213,6 @@ class MultiFeed:
                 "OTCFEED_POLL_SECONDS", "120"
             ))
         )
-
-        self.verbose = verbose
 
         self.client = MarketQX(
             assets=self.assets,
@@ -252,10 +225,18 @@ class MultiFeed:
         self.last_poll = None
         self.last_success = None
         self.available_assets = []
-        self.thread = None
-        self.stop_event = threading.Event()
 
-    def start(self):
+        self.stop_event = threading.Event()
+        self.thread = None
+
+    def start(self, store=None):
+        # Compatible with dashboard.py: feed.start(store)
+        if store is not None:
+            self.store = store
+
+        if self.store is None:
+            self.store = CandleStore()
+
         if self.running:
             return
 
@@ -264,8 +245,8 @@ class MultiFeed:
 
         self.thread = threading.Thread(
             target=self._worker,
-            name="OTCFeedWorker",
-            daemon=True
+            daemon=True,
+            name="OTCFeedWorker"
         )
         self.thread.start()
 
@@ -293,15 +274,15 @@ class MultiFeed:
                 if not self.available_assets:
                     self.connected = False
                     self.last_error = (
-                        "Requested pairs not found in OTCFeed "
-                        "Quotex symbols: " + ", ".join(self.assets)
+                        "Requested Quotex pairs not found: "
+                        + ", ".join(self.assets)
                     )
                     log.error(self.last_error)
                     self.stop_event.wait(120)
                     continue
 
-                saved = 0
                 failed = []
+                saved = 0
 
                 for pair in self.available_assets:
                     if self.stop_event.is_set():
@@ -319,27 +300,25 @@ class MultiFeed:
 
                     for candle in candles:
                         if self.store.add_candle(
-                            pair,
-                            candle,
-                            period=60
+                            pair, candle, 60
                         ):
                             saved += 1
 
                 self.last_poll = int(time.time())
 
                 if failed:
-                    self.last_error = (
-                        "Candle fetch failed: " + ", ".join(failed)
-                    )
                     self.connected = False
+                    self.last_error = (
+                        "Candle fetch failed: "
+                        + ", ".join(failed)
+                    )
                 else:
-                    self.last_error = None
                     self.connected = True
+                    self.last_error = None
                     self.last_success = self.last_poll
 
                 log.info(
-                    "OTCFeed poll complete. Pairs=%s Saved=%s",
-                    len(self.available_assets),
+                    "OTCFeed poll finished. Saved=%s",
                     saved
                 )
 
@@ -348,12 +327,10 @@ class MultiFeed:
             except Exception as exc:
                 self.connected = False
                 self.last_error = str(exc)
-                log.exception("OTCFeed worker error")
+                log.exception("Feed worker failed")
                 self.stop_event.wait(30)
 
     def status(self):
-        client_status = self.client.status()
-
         return {
             "running": self.running,
             "connected": self.connected,
@@ -363,19 +340,18 @@ class MultiFeed:
             "poll_seconds": self.poll_seconds,
             "data_mode": "FREE_PLAN_DELAYED_DATA",
             "available_assets": self.available_assets,
-            "client": client_status,
-            "store": self.store.diagnostics()
+            "client": self.client.status(),
+            "store": (
+                self.store.diagnostics()
+                if self.store else {}
+            )
         }
 
     def stop(self):
         self.running = False
-        self.stop_event.set()
         self.connected = False
-
-        try:
-            self.client.close()
-        except Exception:
-            pass
+        self.stop_event.set()
+        self.client.close()
 
     def close(self):
         self.stop()
