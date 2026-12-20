@@ -1,153 +1,262 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-QX QUANT - transparent 30 scanner + 70 confirmation engine.
-Signal-only. This is a statistical rules engine, not a trained AI model.
-"""
-from __future__ import annotations
-from dataclasses import dataclass, asdict
-from typing import Any, Iterable
-import math
-import time
 
-TARGET_PAIRS = ("USDBDT_otc", "AUDCHF_otc")
-PERIOD = 60
-MIN_CANDLES = 20
+"""
+QX QUANT - 30 SCANNER + 70 CONFIRMATION
+M1 OTC technical analysis.
+Signal only. No automatic trading.
+"""
 
-def _num(v, default=0.0):
+from statistics import mean
+
+
+def ema(values, period):
+    if not values:
+        return 0.0
+
+    alpha = 2.0 / (period + 1)
+    value = float(values[0])
+
+    for item in values[1:]:
+        value += alpha * (float(item) - value)
+
+    return value
+
+
+def calculate_rsi(values, period=14):
+    if len(values) <= period:
+        return 50.0
+
+    changes = [
+        values[i] - values[i - 1]
+        for i in range(len(values) - period, len(values))
+    ]
+
+    gains = sum(max(x, 0) for x in changes) / period
+    losses = sum(max(-x, 0) for x in changes) / period
+
+    if losses == 0:
+        return 100.0 if gains > 0 else 50.0
+
+    rs = gains / losses
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+def normalize_candle(candle):
     try:
-        x = float(v)
-        return x if math.isfinite(x) else default
-    except Exception:
-        return default
+        if isinstance(candle, dict):
+            return (
+                int(candle.get("timestamp", candle.get("time", 0))),
+                float(candle["open"]),
+                float(candle["high"]),
+                float(candle["low"]),
+                float(candle["close"]),
+                float(candle.get("volume", 0)),
+            )
 
-def _candle(row):
-    """Normalize dict or tuple candle formats to (ts,o,h,l,c,v)."""
-    if isinstance(row, dict):
-        ts = row.get("timestamp", row.get("ts", row.get("time", 0)))
-        o = row.get("open", row.get("o", 0))
-        h = row.get("high", row.get("h", 0))
-        l = row.get("low", row.get("l", 0))
-        c = row.get("close", row.get("c", 0))
-        v = row.get("volume", row.get("v", 0))
-    else:
-        a = list(row)
-        # Store schema: timestamp, open, high, low, close, volume.
-        if len(a) >= 5:
-            ts, o, h, l, c = a[:5]
-            v = a[5] if len(a) > 5 else 0
-        else:
-            raise ValueError("Unsupported candle row")
-    return (_num(ts), _num(o), _num(h), _num(l), _num(c), _num(v))
+        return (
+            int(candle[0]),
+            float(candle[1]),
+            float(candle[2]),
+            float(candle[3]),
+            float(candle[4]),
+            float(candle[5] or 0),
+        )
 
-def _ema(values, period):
-    if not values: return 0.0
-    k = 2.0 / (period + 1.0)
-    result = values[0]
-    for value in values[1:]:
-        result = value * k + result * (1-k)
+    except (ValueError, TypeError, KeyError, IndexError):
+        return None
+
+
+def analyze_pair(candles):
+    candles = [
+        normalize_candle(c)
+        for c in (candles or [])
+    ]
+
+    candles = [
+        c for c in candles
+        if c is not None and c[4] > 0
+    ]
+
+    candles.sort(key=lambda x: x[0])
+
+    result = {
+        "direction": "WAIT",
+        "status": "WAIT",
+        "confidence": 0,
+        "rsi": 50,
+        "agreement": 0,
+        "scanner_votes": {"UP": 0, "DOWN": 0},
+        "confirmation_votes": {"UP": 0, "DOWN": 0},
+        "reason": "Waiting for completed candles",
+        "candles": len(candles),
+    }
+
+    if len(candles) < 20:
+        result["reason"] = (
+            f"Need 20 candles; available {len(candles)}"
+        )
+        return result
+
+    opens = [c[1] for c in candles]
+    highs = [c[2] for c in candles]
+    lows = [c[3] for c in candles]
+    closes = [c[4] for c in candles]
+
+    price = closes[-1]
+    previous_price = closes[-2]
+
+    rsi = calculate_rsi(closes)
+    ema5 = ema(closes[-40:], 5)
+    ema9 = ema(closes[-50:], 9)
+    ema20 = ema(closes[-60:], 20)
+
+    momentum = closes[-1] - closes[-4]
+    old_momentum = closes[-4] - closes[-7]
+
+    last_open = opens[-1]
+    last_high = highs[-1]
+    last_low = lows[-1]
+    last_close = closes[-1]
+
+    candle_range = max(last_high - last_low, 1e-12)
+    candle_body = last_close - last_open
+    close_position = (last_close - last_low) / candle_range
+
+    recent_high = max(highs[-11:-1])
+    recent_low = min(lows[-11:-1])
+
+    # 30 scanner checks
+    scanner = []
+
+    checks = [
+        ema5 > ema9,
+        ema9 > ema20,
+        price > ema20,
+        momentum > 0,
+        old_momentum > 0,
+        candle_body > 0,
+        close_position > 0.60,
+        price > recent_high,
+        closes[-1] > closes[-2],
+        closes[-1] > closes[-3],
+        closes[-1] > closes[-5],
+        ema5 > ema20,
+        ema9 > ema(closes[-50:], 15),
+        closes[-2] > closes[-3],
+        closes[-3] > closes[-4],
+    ]
+
+    for check in checks:
+        scanner.append("UP" if check else "DOWN")
+
+    for period in (3, 5, 7, 9, 12, 15, 18, 20, 24, 30):
+        average = ema(closes[-max(period * 2, 40):], period)
+        scanner.append("UP" if price > average else "DOWN")
+
+    # Keep exactly 30 scanner votes
+    scanner = scanner[:30]
+
+    # 70 confirmation checks
+    confirmation = []
+
+    for period in range(5, 75):
+        average = ema(closes[-min(len(closes), period * 2):], period)
+        confirmation.append(
+            "UP" if price > average else "DOWN"
+        )
+
+    confirmation = confirmation[:70]
+
+    scanner_up = scanner.count("UP")
+    scanner_down = scanner.count("DOWN")
+
+    confirm_up = confirmation.count("UP")
+    confirm_down = confirmation.count("DOWN")
+
+    scanner_direction = (
+        "UP" if scanner_up > scanner_down else
+        "DOWN" if scanner_down > scanner_up else "WAIT"
+    )
+
+    confirmation_direction = (
+        "UP" if confirm_up > confirm_down else
+        "DOWN" if confirm_down > confirm_up else "WAIT"
+    )
+
+    total_up = scanner_up + confirm_up
+    total_down = scanner_down + confirm_down
+    total = total_up + total_down
+
+    confidence = round(
+        max(total_up, total_down) / max(total, 1) * 100,
+        1
+    )
+
+    agreement = round(
+        min(scanner_up, scanner_down) * 0
+        + min(confirm_up, confirm_down) * 0
+        + (
+            min(
+                scanner_up / 30,
+                confirm_up / 70
+            ) if total_up > total_down else
+            min(
+                scanner_down / 30,
+                confirm_down / 70
+            )
+        ),
+        2
+    )
+
+    # Avoid signals in overextended RSI conditions.
+    rsi_ok_up = rsi < 72
+    rsi_ok_down = rsi > 28
+
+    direction = "WAIT"
+    reason = "Scanner and confirmation disagree"
+
+    if (
+        scanner_direction == "UP"
+        and confirmation_direction == "UP"
+        and confidence >= 60
+        and rsi_ok_up
+    ):
+        direction = "UP"
+        reason = "Scanner and confirmation support UP"
+
+    elif (
+        scanner_direction == "DOWN"
+        and confirmation_direction == "DOWN"
+        and confidence >= 60
+        and rsi_ok_down
+    ):
+        direction = "DOWN"
+        reason = "Scanner and confirmation support DOWN"
+
+    elif rsi >= 72:
+        reason = "RSI high; waiting for a safer setup"
+
+    elif rsi <= 28:
+        reason = "RSI low; waiting for a safer setup"
+
+    result.update({
+        "direction": direction,
+        "status": "CONFIRMED" if direction != "WAIT" else "WAIT",
+        "confidence": confidence,
+        "rsi": round(rsi, 2),
+        "agreement": agreement,
+        "scanner_votes": {
+            "UP": scanner_up,
+            "DOWN": scanner_down,
+        },
+        "confirmation_votes": {
+            "UP": confirm_up,
+            "DOWN": confirm_down,
+        },
+        "reason": reason,
+        "candles": len(candles),
+        "price": price,
+    })
+
     return result
-
-def _rsi(closes, period=14):
-    if len(closes) < period + 1: return 50.0
-    changes = [closes[i] - closes[i-1] for i in range(1, len(closes))]
-    gains = sum(max(x, 0) for x in changes[-period:]) / period
-    losses = sum(max(-x, 0) for x in changes[-period:]) / period
-    if losses == 0: return 100.0 if gains else 50.0
-    return 100 - 100/(1 + gains/losses)
-
-def analyze_pair(asset: str, feed: Any, period: int = PERIOD) -> dict:
-    try:
-        raw = feed.get_candles(asset, period=period, limit=120)
-        candles = [_candle(x) for x in (raw or [])]
-        candles.sort(key=lambda x: x[0])
-        # Drop a currently-forming candle when its timestamp is in this minute.
-        if len(candles) >= 2 and candles[-1][0] >= int(time.time() // period) * period:
-            candles = candles[:-1]
-        if len(candles) < MIN_CANDLES:
-            return {"asset": asset, "direction": "WAIT", "status": "WAIT",
-                    "confidence": 0, "agreement": 0, "candles": len(candles),
-                    "reason": f"Need {MIN_CANDLES} completed candles; have {len(candles)}"}
-        closes = [x[4] for x in candles]
-        opens = [x[1] for x in candles]
-        highs = [x[2] for x in candles]
-        lows = [x[3] for x in candles]
-        up_s = down_s = 0.0
-        up_c = down_c = 0.0
-        # 30 scanner points: trend, momentum, RSI, candle structure, breakout.
-        fast, slow = _ema(closes[-30:], 5), _ema(closes[-50:], 13)
-        if fast > slow: up_s += 8
-        elif fast < slow: down_s += 8
-        momentum = closes[-1] - closes[-4]
-        if momentum > 0: up_s += 7
-        elif momentum < 0: down_s += 7
-        rsi = _rsi(closes)
-        if 50 < rsi < 72: up_s += 6
-        elif 28 < rsi < 50: down_s += 6
-        body = closes[-1] - opens[-1]
-        if body > 0: up_s += 5
-        elif body < 0: down_s += 5
-        if closes[-1] > max(highs[-8:-1]): up_s += 4
-        elif closes[-1] < min(lows[-8:-1]): down_s += 4
-        # 70 confirmation points: independent confirmation checks.
-        if closes[-1] > _ema(closes[-20:], 9): up_c += 12
-        else: down_c += 12
-        if closes[-1] > closes[-2]: up_c += 10
-        elif closes[-1] < closes[-2]: down_c += 10
-        if closes[-1] > closes[-5]: up_c += 9
-        elif closes[-1] < closes[-5]: down_c += 9
-        # Consecutive candle direction.
-        recent = [closes[i] - opens[i] for i in range(-4, 0)]
-        pos, neg = sum(x > 0 for x in recent), sum(x < 0 for x in recent)
-        if pos >= 3: up_c += 10
-        elif neg >= 3: down_c += 10
-        # Volatility-adjusted location in recent range.
-        rng_hi, rng_lo = max(highs[-12:]), min(lows[-12:])
-        location = (closes[-1]-rng_lo)/(rng_hi-rng_lo) if rng_hi > rng_lo else .5
-        if location > .62: up_c += 9
-        elif location < .38: down_c += 9
-        # Candle close location and wick rejection.
-        last_range = max(highs[-1]-lows[-1], 1e-12)
-        close_pos = (closes[-1]-lows[-1])/last_range
-        if close_pos > .7: up_c += 10
-        elif close_pos < .3: down_c += 10
-        # EMA alignment.
-        e8, e21 = _ema(closes[-30:], 8), _ema(closes[-40:], 21)
-        if e8 > e21: up_c += 10
-        elif e8 < e21: down_c += 10
-
-        scanner_total = up_s + down_s
-        confirm_total = up_c + down_c
-        up_total, down_total = up_s + up_c, down_s + down_c
-        total = max(up_total + down_total, 1)
-        agreement = round(100 * max(up_total, down_total) / total)
-        margin = abs(up_total - down_total)
-        direction = "UP" if up_total > down_total else "DOWN" if down_total > up_total else "WAIT"
-        confidence = min(95, round(50 + 45 * margin / max(total, 1)))
-        # Require both stages to lean the same way and a meaningful margin.
-        scanner_dir = "UP" if up_s > down_s else "DOWN" if down_s > up_s else "WAIT"
-        confirm_dir = "UP" if up_c > down_c else "DOWN" if down_c > up_c else "WAIT"
-        if direction == "WAIT" or scanner_dir != direction or confirm_dir != direction or confidence < 58:
-            status, direction = "WAIT", "WAIT"
-            reason = "Scanner and confirmation are mixed or weak"
-        else:
-            status, reason = "CONFIRMED", "30 scanner + 70 confirmation agree"
-        return {
-            "asset": asset, "direction": direction, "status": status,
-            "confidence": confidence if status == "CONFIRMED" else 0,
-            "agreement": agreement, "scanner_up": round(up_s,1),
-            "scanner_down": round(down_s,1), "confirmation_up": round(up_c,1),
-            "confirmation_down": round(down_c,1), "rsi": round(rsi,1),
-            "candles": len(candles), "reason": reason,
-            "candle_timestamp": int(candles[-1][0])
-        }
-    except Exception as exc:
-        return {"asset": asset, "direction": "WAIT", "status": "WAIT",
-                "confidence": 0, "agreement": 0, "candles": 0,
-                "reason": f"Analysis error: {type(exc).__name__}: {exc}"}
-
-def scan_all(assets=None, feed=None, engine="hybrid", top=20, include_neutral=True, period=PERIOD):
-    selected = list(assets or TARGET_PAIRS)
-    results = [analyze_pair(a, feed, period) for a in selected]
-    results.sort(key=lambda x: (x.get("status") == "CONFIRMED", x.get("confidence", 0)), reverse=True)
-    return {"results": results[:top], "scanned": len(results), "engine": "30 SCANNER + 70 CONFIRMATION"}
