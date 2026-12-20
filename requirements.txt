@@ -1,1 +1,1 @@
-websocket-client>=1.8.0
+Flask>=3.0.0,<4.0.0
