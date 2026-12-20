@@ -2,9 +2,10 @@
 # -*- coding: utf-8 -*-
 
 """
-QX QUANT - 100 CHECK M1 OTC SIGNAL DASHBOARD
-30 Scanner + 70 Confirmation
-Signal only. No auto trading.
+QX QUANT 100 AI ULTRA
+30 SCANNER + 70 CONFIRMATION
+OTC M1 SIGNAL DASHBOARD
+Signal only - no automatic trading.
 """
 
 import os
@@ -25,6 +26,7 @@ PORT = int(os.getenv("PORT", "10000"))
 SCAN_INTERVAL = 3
 
 store = CandleStore()
+
 feed = MultiFeed(
     assets=list(TARGET_PAIRS),
     periods=[60],
@@ -51,7 +53,8 @@ state = {
     "error": "",
 }
 
-history = deque(maxlen=100)
+history = deque(maxlen=50)
+last_history_signal = {}
 
 
 def scan_loop():
@@ -77,13 +80,26 @@ def scan_loop():
 
                 results[pair] = result
 
-                if result["direction"] in ("UP", "DOWN"):
-                    history.appendleft({
-                        "pair": pair,
-                        "direction": result["direction"],
-                        "confidence": result["confidence"],
-                        "time": int(time.time()),
-                    })
+                direction = result.get("direction", "WAIT")
+
+                if direction in ("UP", "DOWN"):
+                    signature = (
+                        direction,
+                        result.get("confidence", 0),
+                        result.get("candles", 0),
+                    )
+
+                    if last_history_signal.get(pair) != signature:
+                        history.appendleft({
+                            "pair": pair,
+                            "direction": direction,
+                            "confidence": result.get("confidence", 0),
+                            "time": int(time.time()),
+                        })
+                        last_history_signal[pair] = signature
+
+                else:
+                    last_history_signal.pop(pair, None)
 
             with lock:
                 state["pairs"] = results
@@ -92,7 +108,7 @@ def scan_loop():
                 )
                 state["last_scan"] = int(time.time())
                 state["scan_count"] += 1
-                state["error"] = feed.error
+                state["error"] = feed.error or ""
 
         except Exception as exc:
             traceback.print_exc()
@@ -117,6 +133,7 @@ def health():
     return jsonify({
         "ok": True,
         "service": "QX QUANT",
+        "timeframe": "M1",
     })
 
 
@@ -126,15 +143,21 @@ def api_state():
         response = dict(state)
         response["pairs"] = dict(state["pairs"])
         response["history"] = list(history)
-        response["connection"] = (
-            "CONNECTED" if feed.connected else "DISCONNECTED"
-        )
-        response["candles"] = store.count()
-        response["ticks"] = (
-            int(time.time() - feed.last_tick)
-            if feed.last_tick else None
-        )
-        response["timer_remaining"] = 60 - (int(time.time()) % 60)
+
+    response["connection"] = (
+        "CONNECTED" if feed.connected else "DISCONNECTED"
+    )
+
+    response["candles"] = store.count()
+
+    response["ticks"] = (
+        int(time.time() - feed.last_tick)
+        if feed.last_tick else None
+    )
+
+    response["timer_remaining"] = (
+        60 - (int(time.time()) % 60)
+    )
 
     return jsonify(response)
 
@@ -142,330 +165,480 @@ def api_state():
 HTML = r"""
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport"
+content="width=device-width, initial-scale=1">
+
 <title>QX QUANT 100 AI ULTRA</title>
 
 <style>
+
 * {
     box-sizing: border-box;
 }
 
 body {
     margin: 0;
-    padding: 14px;
+    padding: 12px;
     background: #080d18;
-    color: #ffffff;
+    color: white;
     font-family: Arial, sans-serif;
 }
 
 .container {
-    max-width: 900px;
+    width: 100%;
+    max-width: 850px;
     margin: auto;
 }
 
 .header {
     text-align: center;
-    padding: 18px 8px;
+    padding: 18px 5px;
 }
 
 .header h1 {
-    color: #36d9ff;
+    color: #32d9ff;
     font-size: 27px;
     margin: 0 0 8px;
+    font-weight: 900;
 }
 
 .subtitle {
-    color: #9baac2;
+    color: #a4b3ca;
     font-size: 12px;
 }
 
-.status {
-    display: flex;
-    justify-content: space-between;
+.statusbar {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
     gap: 10px;
-    background: #131d30;
-    border: 1px solid #273854;
-    padding: 13px;
-    border-radius: 12px;
     margin-bottom: 14px;
+}
+
+.statusbox {
+    background: #142139;
+    border: 1px solid #293c5b;
+    border-radius: 12px;
+    padding: 14px;
+    text-align: center;
     font-size: 13px;
 }
 
-.card {
-    background: #121c2e;
-    border: 1px solid #293a56;
-    border-radius: 17px;
-    padding: 17px;
-    margin-bottom: 16px;
+.statusbox strong {
+    display: block;
+    margin-top: 6px;
+    color: #36d9ff;
+    font-size: 17px;
 }
 
-.pair {
-    font-size: 19px;
-    color: #dce9ff;
+.card {
+    background: #121d30;
+    border: 1px solid #293b59;
+    border-radius: 17px;
+    padding: 17px;
+    margin-bottom: 15px;
+    box-shadow: 0 5px 18px #0005;
+}
+
+.pairname {
+    font-size: 20px;
     font-weight: bold;
+    color: #e2edff;
+}
+
+.timeframe {
+    color: #8da5c5;
+    font-size: 12px;
+    margin-top: 5px;
 }
 
 .signal {
-    text-align: center;
-    font-size: 58px;
-    font-weight: 900;
-    padding: 15px 5px;
-    margin: 12px 0;
+    margin: 15px 0;
+    padding: 17px 5px;
     border-radius: 14px;
-    background: #263248;
+    text-align: center;
+    font-size: 62px;
+    font-weight: 1000;
     letter-spacing: 2px;
 }
 
 .UP {
-    color: #00f59b;
-    background: #063b2c;
+    background: #063c2c;
+    color: #00ff9d;
+    border: 1px solid #00a86b;
 }
 
 .DOWN {
-    color: #ff5268;
-    background: #481c2b;
+    background: #471c2a;
+    color: #ff536c;
+    border: 1px solid #d53a58;
 }
 
 .WAIT {
-    color: #ffd45c;
-    background: #423719;
+    background: #45391b;
+    color: #ffdc65;
+    border: 1px solid #b58c27;
 }
 
-.metrics {
+.grid {
     display: grid;
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: 1fr 1fr;
     gap: 10px;
 }
 
 .metric {
-    background: #1b2940;
-    padding: 13px;
+    background: #1c2b43;
     border-radius: 11px;
+    padding: 13px 10px;
+    min-width: 0;
 }
 
 .metric small {
-    color: #9aacc8;
     display: block;
-    margin-bottom: 7px;
+    color: #9cafca;
+    font-size: 11px;
+    margin-bottom: 8px;
 }
 
 .metric strong {
-    font-size: 19px;
+    font-size: 18px;
+    overflow-wrap: anywhere;
 }
 
 .reason {
-    color: #aab9d0;
+    background: #192840;
+    border-radius: 10px;
+    padding: 12px;
+    margin-top: 12px;
+    color: #c0d0e7;
     font-size: 13px;
-    line-height: 1.5;
-    margin-top: 13px;
+    line-height: 1.6;
 }
 
-.engine {
-    color: #38d7ff;
+.section-title {
+    font-weight: bold;
+    font-size: 16px;
+    margin-bottom: 14px;
+}
+
+.engine-text {
+    color: #35d9ff;
+    line-height: 1.9;
     font-size: 13px;
-    margin-top: 14px;
+}
+
+.history-item {
+    padding: 10px 3px;
+    border-bottom: 1px solid #293b59;
+    font-size: 13px;
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.history-UP {
+    color: #00ff9d;
+}
+
+.history-DOWN {
+    color: #ff536c;
 }
 
 .footer {
-    color: #8292ac;
-    font-size: 11px;
+    color: #8193ae;
     text-align: center;
-    line-height: 1.7;
-    padding: 15px 5px;
+    font-size: 11px;
+    line-height: 1.8;
+    padding: 18px 5px;
 }
 
-#history {
-    font-size: 12px;
-    line-height: 1.9;
-    color: #cbd8ed;
-}
+@media(max-width:420px) {
 
-@media (max-width: 420px) {
     body {
-        padding: 9px;
-    }
-
-    .signal {
-        font-size: 48px;
+        padding: 8px;
     }
 
     .header h1 {
         font-size: 23px;
     }
+
+    .signal {
+        font-size: 52px;
+    }
+
+    .metric strong {
+        font-size: 16px;
+    }
+
 }
+
 </style>
 </head>
 
 <body>
+
 <div class="container">
 
     <div class="header">
         <h1>QX QUANT 100 AI ULTRA</h1>
         <div class="subtitle">
-            30 SCANNER + 70 CONFIRMATION | OTC M1
+            30 SCANNER + 70 CONFIRMATION
+            | OTC M1 ENGINE
         </div>
     </div>
 
-    <div class="status">
-        <span>Feed: <b id="connection">CONNECTING</b></span>
-        <span>M1: <b id="timer">60s</b></span>
+    <div class="statusbar">
+
+        <div class="statusbox">
+            CONNECTION
+            <strong id="connection">CONNECTING</strong>
+        </div>
+
+        <div class="statusbox">
+            NEXT M1 TIMER
+            <strong id="timer">60s</strong>
+        </div>
+
     </div>
 
     <div id="cards">
-        <div class="card">Loading market data...</div>
+        <div class="card">
+            Loading market data...
+        </div>
     </div>
 
     <div class="card">
-        <b>ENGINE DIAGNOSTICS</b>
-        <div class="engine">
-            Scanner: 30 checks<br>
-            Confirmation: 70 checks<br>
-            Timeframe: M1<br>
-            Mode: Signal only
+
+        <div class="section-title">
+            ENGINE DIAGNOSTICS
         </div>
+
+        <div class="engine-text">
+            Scanner System: 30 checks<br>
+            Confirmation System: 70 checks<br>
+            Total Checks: 100<br>
+            Timeframe: M1<br>
+            Market: OTC<br>
+            Mode: Signal Only
+        </div>
+
         <div class="reason" id="diagnostics">
             Waiting for market feed...
         </div>
+
     </div>
 
     <div class="card">
-        <b>RECENT SIGNAL HISTORY</b>
-        <div id="history">No confirmed signals yet.</div>
+
+        <div class="section-title">
+            SIGNAL HISTORY
+        </div>
+
+        <div id="history">
+            No confirmed signals yet.
+        </div>
+
     </div>
 
     <div class="footer">
-        QX QUANT | Technical signal dashboard<br>
-        No automatic trading. Confidence is not a guarantee.
+        QX QUANT 100 AI ULTRA<br>
+        Signal only. No automatic trading.<br>
+        Confidence score is not a guarantee.
     </div>
 
 </div>
 
 <script>
-function escapeHTML(value) {
-    return String(value ?? "").replace(/[&<>"']/g, function(c) {
-        return {
-            "&": "&amp;",
-            "<": "&lt;",
-            ">": "&gt;",
-            '"': "&quot;",
-            "'": "&#39;"
-        }[c];
-    });
+
+function safe(value) {
+    return String(value ?? "").replace(
+        /[&<>"']/g,
+        function(c) {
+            return {
+                "&": "&amp;",
+                "<": "&lt;",
+                ">": "&gt;",
+                '"': "&quot;",
+                "'": "&#39;"
+            }[c];
+        }
+    );
 }
 
+
 function renderPair(pair, data) {
-    const direction = ["UP", "DOWN"].includes(data.direction)
-        ? data.direction : "WAIT";
+
+    let direction = data.direction || "WAIT";
+
+    if (!["UP", "DOWN"].includes(direction)) {
+        direction = "WAIT";
+    }
 
     const scanner = data.scanner_votes || {};
     const confirmation = data.confirmation_votes || {};
 
     return `
     <div class="card">
-        <div class="pair">${escapeHTML(pair)}</div>
+
+        <div class="pairname">
+            ${safe(pair)}
+        </div>
+
+        <div class="timeframe">
+            OTC MARKET | M1 TIMEFRAME
+        </div>
 
         <div class="signal ${direction}">
             ${direction}
         </div>
 
-        <div class="metrics">
+        <div class="grid">
+
             <div class="metric">
                 <small>CONFIDENCE SCORE</small>
-                <strong>${escapeHTML(data.confidence)}%</strong>
+                <strong>${safe(data.confidence)}%</strong>
             </div>
 
             <div class="metric">
-                <small>RSI</small>
-                <strong>${escapeHTML(data.rsi)}</strong>
+                <small>RSI VALUE</small>
+                <strong>${safe(data.rsi)}</strong>
             </div>
 
             <div class="metric">
-                <small>30 SCANNER</small>
+                <small>30 SCANNER VOTES</small>
                 <strong>
-                    ${escapeHTML(scanner.UP || 0)} UP /
-                    ${escapeHTML(scanner.DOWN || 0)} DOWN
+                    ${safe(scanner.UP || 0)} /
+                    ${safe(scanner.DOWN || 0)}
                 </strong>
             </div>
 
             <div class="metric">
-                <small>70 CONFIRMATION</small>
+                <small>70 CONFIRMATION VOTES</small>
                 <strong>
-                    ${escapeHTML(confirmation.UP || 0)} UP /
-                    ${escapeHTML(confirmation.DOWN || 0)} DOWN
+                    ${safe(confirmation.UP || 0)} /
+                    ${safe(confirmation.DOWN || 0)}
                 </strong>
             </div>
+
         </div>
 
         <div class="reason">
-            ${escapeHTML(data.reason)}
-            <br>
-            Completed candles: ${escapeHTML(data.candles)}
+            STATUS: ${safe(data.status || "WAIT")}<br>
+            REASON: ${safe(data.reason || "Waiting")}<br>
+            COMPLETED CANDLES: ${safe(data.candles || 0)}
         </div>
-    </div>`;
+
+    </div>
+    `;
 }
 
+
 async function updateDashboard() {
+
     try {
-        const response = await fetch("/api/state", {
-            cache: "no-store"
-        });
+
+        const response = await fetch(
+            "/api/state",
+            {cache: "no-store"}
+        );
+
+        if (!response.ok) {
+            throw new Error("API response error");
+        }
 
         const data = await response.json();
 
-        document.getElementById("connection").textContent =
-            data.connection || "DISCONNECTED";
+        document.getElementById(
+            "connection"
+        ).textContent = data.connection || "DISCONNECTED";
 
-        document.getElementById("timer").textContent =
+        document.getElementById(
+            "timer"
+        ).textContent =
             (data.timer_remaining ?? 60) + "s";
 
         const pairs = data.pairs || {};
+
         let html = "";
 
-        for (const pair of ["USDBDT_otc", "AUDCHF_otc"]) {
+        for (const pair of [
+            "USDBDT_otc",
+            "AUDCHF_otc"
+        ]) {
+
             html += renderPair(
                 pair,
                 pairs[pair] || {
                     direction: "WAIT",
+                    status: "WAIT",
                     confidence: 0,
                     rsi: 50,
                     candles: 0,
-                    reason: "Waiting for data"
+                    reason: "Waiting for live candle data",
+                    scanner_votes: {},
+                    confirmation_votes: {}
                 }
             );
+
         }
 
-        document.getElementById("cards").innerHTML = html;
+        document.getElementById(
+            "cards"
+        ).innerHTML = html;
 
-        document.getElementById("diagnostics").textContent =
-            "Scans: " + data.scan_count +
-            " | Stored candles: " + data.candles +
-            " | Last scan: " +
-            (data.last_scan
-                ? new Date(data.last_scan * 1000).toLocaleTimeString()
-                : "Waiting") +
-            (data.error ? " | Error: " + data.error : "");
+        let diagnostics =
+            "Total scans: " + (data.scan_count || 0) +
+            " | Stored candles: " + (data.candles || 0);
+
+        if (data.last_scan) {
+            diagnostics +=
+                " | Last scan: " +
+                new Date(
+                    data.last_scan * 1000
+                ).toLocaleTimeString();
+        }
+
+        if (data.error) {
+            diagnostics +=
+                " | Feed error: " + data.error;
+        }
+
+        document.getElementById(
+            "diagnostics"
+        ).textContent = diagnostics;
 
         const records = data.history || [];
 
-        document.getElementById("history").innerHTML =
-            records.length
-            ? records.slice(0, 12).map(item =>
-                `<div>${escapeHTML(item.pair)} —
-                <b>${escapeHTML(item.direction)}</b> —
-                ${escapeHTML(item.confidence)}%</div>`
-              ).join("")
+        document.getElementById(
+            "history"
+        ).innerHTML = records.length
+            ? records.slice(0, 15).map(item => `
+                <div class="history-item">
+                    <span>${safe(item.pair)}</span>
+                    <b class="history-${safe(item.direction)}">
+                        ${safe(item.direction)}
+                    </b>
+                    <span>${safe(item.confidence)}%</span>
+                </div>
+            `).join("")
             : "No confirmed signals yet.";
 
     } catch (error) {
-        document.getElementById("connection").textContent =
-            "API ERROR";
+
+        document.getElementById(
+            "connection"
+        ).textContent = "API ERROR";
+
     }
+
 }
+
 
 updateDashboard();
 setInterval(updateDashboard, 3000);
+
 </script>
 
 </body>
@@ -476,19 +649,20 @@ setInterval(updateDashboard, 3000);
 def start_services():
     feed.start()
 
-    thread = threading.Thread(
+    worker = threading.Thread(
         target=scan_loop,
-        daemon=True
+        daemon=True,
     )
-    thread.start()
+    worker.start()
 
 
 if __name__ == "__main__":
+
     start_services()
 
     print(
-        "QX QUANT SIGNAL DASHBOARD STARTED",
-        flush=True
+        "QX QUANT DASHBOARD STARTED",
+        flush=True,
     )
 
     app.run(
