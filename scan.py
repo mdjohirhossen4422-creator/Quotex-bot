@@ -2,13 +2,12 @@
 # -*- coding: utf-8 -*-
 
 """
-QX QUANT SMART SIGNAL ENGINE
-M1 | EMA 9/21/50 | RSI 14 | ADX 14 | MACD
-Signal-only. No guaranteed win rate.
+QX QUANT SMART SIGNAL
+M1 | 60 completed candles
+EMA 9/21/50 | RSI 14 | ADX 14 | MACD
 """
 
 from math import isfinite
-
 
 MIN_CANDLES = 60
 MIN_ADX = 20
@@ -19,13 +18,13 @@ def ema(values, period):
     if len(values) < period:
         return None
 
+    value = sum(values[:period]) / period
     alpha = 2.0 / (period + 1)
-    result = sum(values[:period]) / period
 
-    for value in values[period:]:
-        result = alpha * value + (1 - alpha) * result
+    for item in values[period:]:
+        value = alpha * item + (1 - alpha) * value
 
-    return result
+    return value
 
 
 def rsi(values, period=14):
@@ -45,12 +44,11 @@ def rsi(values, period=14):
 
     if avg_loss == 0:
         return 100.0
-
     if avg_gain == 0:
         return 0.0
 
     rs = avg_gain / avg_loss
-    return 100.0 - (100.0 / (1.0 + rs))
+    return 100 - (100 / (1 + rs))
 
 
 def adx(rows, period=14):
@@ -59,25 +57,20 @@ def adx(rows, period=14):
 
     plus_dm = []
     minus_dm = []
-    trs = []
+    tr_values = []
 
     for i in range(1, len(rows)):
         prev = rows[i - 1]
         curr = rows[i]
 
-        # Candle format: [timestamp, open, high, low, close]
+        # Candle columns: time, open, high, low, close
         up = curr[2] - prev[2]
         down = prev[3] - curr[3]
 
-        plus_dm.append(
-            up if up > down and up > 0 else 0.0
-        )
+        plus_dm.append(up if up > down and up > 0 else 0.0)
+        minus_dm.append(down if down > up and down > 0 else 0.0)
 
-        minus_dm.append(
-            down if down > up and down > 0 else 0.0
-        )
-
-        trs.append(max(
+        tr_values.append(max(
             curr[2] - curr[3],
             abs(curr[2] - prev[4]),
             abs(curr[3] - prev[4])
@@ -85,25 +78,19 @@ def adx(rows, period=14):
 
     dx_values = []
 
-    for i in range(period - 1, len(trs)):
+    for i in range(period - 1, len(tr_values)):
         start = i - period + 1
-
-        tr = sum(trs[start:i + 1])
+        tr = sum(tr_values[start:i + 1])
 
         if tr <= 0:
             continue
 
-        plus = sum(plus_dm[start:i + 1])
-        minus = sum(minus_dm[start:i + 1])
+        pdi = 100 * sum(plus_dm[start:i + 1]) / tr
+        mdi = 100 * sum(minus_dm[start:i + 1]) / tr
 
-        pdi = 100.0 * plus / tr
-        mdi = 100.0 * minus / tr
-
-        total = pdi + mdi
-
-        if total > 0:
+        if pdi + mdi > 0:
             dx_values.append(
-                100.0 * abs(pdi - mdi) / total
+                100 * abs(pdi - mdi) / (pdi + mdi)
             )
 
     if len(dx_values) < period:
@@ -116,66 +103,46 @@ def macd(values):
     if len(values) < 35:
         return None, None
 
-    macd_values = []
+    lines = []
 
     for i in range(25, len(values)):
         fast = ema(values[:i + 1], 12)
         slow = ema(values[:i + 1], 26)
+        lines.append(fast - slow)
 
-        if fast is None or slow is None:
-            continue
-
-        macd_values.append(fast - slow)
-
-    if len(macd_values) < 9:
+    if len(lines) < 9:
         return None, None
 
-    line = macd_values[-1]
-    signal = ema(macd_values, 9)
-
-    return line, signal
+    return lines[-1], ema(lines, 9)
 
 
-def wait(reason, candles=0, **extra):
+def wait(reason, count=0, **extra):
     result = {
         "signal": "WAIT",
         "confidence": 0,
+        "status": "WAIT",
         "reason": reason,
-        "candles": candles
+        "note": reason,
+        "candles": count
     }
-
     result.update(extra)
     return result
 
 
 def analyze(rows):
-    """
-    Input:
-      rows = [
-        [timestamp, open, high, low, close],
-        ...
-      ]
-
-    Output:
-      signal = UP / DOWN / WAIT
-    """
-
     if not isinstance(rows, (list, tuple)):
         return wait("Invalid candle data")
 
     if len(rows) < MIN_CANDLES:
         return wait(
-            f"Need {MIN_CANDLES} completed candles; "
-            f"have {len(rows)}",
+            f"Need 60 completed candles; have {len(rows)}",
             len(rows)
         )
 
     try:
-        candles = rows[-MIN_CANDLES:]
-
         clean = []
 
-        for row in candles:
+        for row in rows[-120:]:
             if len(row) < 5:
                 return wait("Invalid OHLC candle format")
 
@@ -183,10 +150,10 @@ def analyze(rows):
 
             if not all(isfinite(x) for x in
                        (ts, op, high, low, close)):
-                return wait("Invalid candle values")
+                return wait("Non-finite candle data")
 
             if min(op, high, low, close) <= 0:
-                return wait("Invalid candle price")
+                return wait("Invalid price")
 
             if high < max(op, close, low):
                 return wait("Invalid candle high")
@@ -196,38 +163,33 @@ def analyze(rows):
 
             clean.append([ts, op, high, low, close])
 
+        if len(clean) < MIN_CANDLES:
+            return wait("Not enough valid candles", len(clean))
+
         closes = [x[4] for x in clean]
 
         e9 = ema(closes, 9)
         e21 = ema(closes, 21)
         e50 = ema(closes, 50)
-
         r = rsi(closes, 14)
         a = adx(clean, 14)
-
         macd_line, macd_signal = macd(closes)
 
-        indicators = [
-            e9, e21, e50, r, a,
-            macd_line, macd_signal
-        ]
-
-        if any(x is None for x in indicators):
-            return wait(
-                "Indicator calculation incomplete",
-                len(clean)
-            )
+        if any(x is None for x in
+               (e9, e21, e50, r, a, macd_line, macd_signal)):
+            return wait("Indicator calculation incomplete", len(clean))
 
         if a < MIN_ADX:
             return wait(
-                "Weak trend: ADX below 20",
+                "ADX below 20: weak trend",
                 len(clean),
-                adx=round(a, 2)
+                adx=round(a, 2),
+                rsi=round(r, 2)
             )
 
         votes = []
 
-        # 1. EMA trend alignment
+        # EMA alignment
         if e9 > e21 > e50:
             votes.append(1)
         elif e9 < e21 < e50:
@@ -235,7 +197,7 @@ def analyze(rows):
         else:
             votes.append(0)
 
-        # 2. Price vs EMA 50
+        # Price position
         if closes[-1] > e50:
             votes.append(1)
         elif closes[-1] < e50:
@@ -243,7 +205,7 @@ def analyze(rows):
         else:
             votes.append(0)
 
-        # 3. RSI momentum
+        # RSI momentum
         if 55 <= r <= 70:
             votes.append(1)
         elif 30 <= r <= 45:
@@ -251,7 +213,7 @@ def analyze(rows):
         else:
             votes.append(0)
 
-        # 4. MACD direction
+        # MACD
         if macd_line > macd_signal:
             votes.append(1)
         elif macd_line < macd_signal:
@@ -259,7 +221,7 @@ def analyze(rows):
         else:
             votes.append(0)
 
-        # 5. Recent price movement
+        # Recent momentum
         if closes[-1] > closes[-4]:
             votes.append(1)
         elif closes[-1] < closes[-4]:
@@ -273,11 +235,9 @@ def analyze(rows):
         if up >= 4 and down == 0:
             direction = "UP"
             agreement = up
-
         elif down >= 4 and up == 0:
             direction = "DOWN"
             agreement = down
-
         else:
             return wait(
                 "Indicator disagreement",
@@ -288,27 +248,23 @@ def analyze(rows):
                 rsi=round(r, 2)
             )
 
-        # Conservative trend-strength score.
-        confidence = min(
-            95,
-            80 + (agreement - 4) * 5
-        )
+        # Technical score only; NOT a win probability.
+        confidence = min(95, 80 + (agreement - 4) * 5)
 
         if confidence < MIN_CONFIDENCE:
-            return wait(
-                "Confidence below minimum",
-                len(clean)
-            )
+            return wait("Score below minimum", len(clean))
 
         return {
             "signal": direction,
             "confidence": confidence,
-            "reason": "Strong indicator agreement",
+            "status": "CONFIRMED",
+            "reason": "Indicator agreement",
+            "note": "Indicator agreement",
             "candles": len(clean),
             "votes": f"{agreement}/5",
-            "ema9": round(e9, 6),
-            "ema21": round(e21, 6),
-            "ema50": round(e50, 6),
+            "ema9": round(e9, 7),
+            "ema21": round(e21, 7),
+            "ema50": round(e50, 7),
             "rsi": round(r, 2),
             "adx": round(a, 2),
             "macd": round(macd_line, 8),
@@ -316,38 +272,37 @@ def analyze(rows):
         }
 
     except Exception as exc:
-        return wait(
-            "Analysis error: " + str(exc),
-            len(rows)
-        )
+        return wait("Analysis error: " + str(exc), len(rows))
 
 
-def scan(asset, feed, period=60):
-    """
-    Compatible with CandleStore.get(asset, limit).
-    """
+def analyze_pair(pair, feed, period=60):
+    """Dashboard-compatible interface."""
 
     try:
-        rows = feed.get(asset, 100)
+        rows = feed.get_candles(
+            pair,
+            period=period,
+            limit=120,
+            completed_only=True
+        )
         return analyze(rows)
 
     except Exception as exc:
         return wait("Feed error: " + str(exc))
 
 
+def scan(asset, feed, period=60):
+    return analyze_pair(asset, feed, period)
+
+
 def scan_all(assets, feed, engine="hybrid",
              top=300, include_neutral=True, period=60):
-    """
-    Dashboard-compatible scan interface.
-    """
 
     results = []
 
     for asset in assets:
-        result = scan(asset, feed, period)
-
+        result = analyze_pair(asset, feed, period)
         result["asset"] = asset
-        result["engine"] = "QX QUANT SMART SIGNAL"
 
         if include_neutral or result["signal"] != "WAIT":
             results.append(result)
