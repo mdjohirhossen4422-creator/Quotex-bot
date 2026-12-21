@@ -2,13 +2,13 @@
 # -*- coding: utf-8 -*-
 
 """
-Keyless MarketQX public WebSocket adapter.
-This is an experimental public-feed connection, not an official Quotex API.
+MarketQX experimental feed adapter.
+No fake ticks, no fake candles, no fabricated history.
+Not an official Quotex API.
 """
 
 import json
 import logging
-import os
 import threading
 import time
 
@@ -16,7 +16,10 @@ import websocket
 
 log = logging.getLogger("MarketQX")
 
-WS_URL = "wss://ws2.market-qx.info/socket.io/?EIO=3&transport=websocket"
+WS_URL = (
+    "wss://ws2.market-qx.info/socket.io/"
+    "?EIO=3&transport=websocket"
+)
 
 TARGET_PAIRS = ("AUDCHF_otc", "USDBDT_otc")
 
@@ -25,24 +28,34 @@ class MarketQX:
 
     def __init__(self):
         self.connected = False
+        self.transport_connected = False
+        self.feed_blocked = False
+
         self.last_error = None
         self.last_success = None
+        self.last_attempt = None
+
         self.symbols = []
         self.last_prices = {}
         self.callbacks = []
+
         self.ws = None
         self.thread = None
+
         self.stop_event = threading.Event()
         self.lock = threading.RLock()
+
         self.subscribed = set()
 
     def add_callback(self, callback):
-        if callback not in self.callbacks:
-            self.callbacks.append(callback)
+        with self.lock:
+            if callback not in self.callbacks:
+                self.callbacks.append(callback)
 
     def _send_event(self, event, payload=None):
-        if not self.ws or not self.connected:
+        if not self.ws or not self.transport_connected:
             return False
+
         try:
             packet = "42" + json.dumps(
                 [event, payload or {}],
@@ -59,31 +72,40 @@ class MarketQX:
             if pair in self.subscribed:
                 continue
 
-            sent = self._send_event(
+            if self._send_event(
                 "instruments/follow",
                 {"asset": pair, "period": 60}
-            )
-
-            if sent:
+            ):
                 self.subscribed.add(pair)
                 log.info("Subscription requested: %s", pair)
 
     def _on_open(self, ws):
-        log.info("WebSocket transport opened")
-        self.last_error = None
+        self.transport_connected = True
+        self.connected = False
+        self.feed_blocked = False
+        log.info("WebSocket transport opened; waiting for feed handshake")
 
     def _on_close(self, ws, code, message):
         self.connected = False
+        self.transport_connected = False
         self.subscribed.clear()
+
         log.warning("WebSocket closed: %s %s", code, message)
 
     def _on_error(self, ws, error):
-        self.last_error = str(error)
+        message = str(error)
+
         self.connected = False
-        log.error("WebSocket error: %s", error)
+        self.transport_connected = False
+        self.last_error = message
+
+        if "403" in message or "Forbidden" in message:
+            self.feed_blocked = True
+            self.last_error = "FEED BLOCKED: Cloudflare HTTP 403"
+
+        log.error("WebSocket error: %s", self.last_error)
 
     def _extract_ticks(self, obj):
-        """Extract tick records from common nested JSON packet shapes."""
         found = []
 
         if isinstance(obj, list):
@@ -112,7 +134,11 @@ class MarketQX:
             try:
                 pair = str(pair)
                 value = float(price)
-                stamp = obj.get("time", obj.get("timestamp", time.time()))
+
+                stamp = obj.get(
+                    "time",
+                    obj.get("timestamp", time.time())
+                )
                 stamp = float(stamp)
 
                 if stamp > 10_000_000_000:
@@ -120,6 +146,7 @@ class MarketQX:
 
                 if pair in TARGET_PAIRS and value > 0:
                     found.append((pair, value, stamp))
+
             except (TypeError, ValueError):
                 pass
 
@@ -129,6 +156,19 @@ class MarketQX:
 
         return found
 
+    def _handle_tick(self, pair, price, stamp):
+        self.last_prices[pair] = price
+        self.last_success = int(time.time())
+
+        with self.lock:
+            callbacks = list(self.callbacks)
+
+        for callback in callbacks:
+            try:
+                callback(pair, price, stamp)
+            except Exception:
+                log.exception("Tick callback failed")
+
     def _on_message(self, ws, message):
         try:
             if message == "2":
@@ -136,70 +176,73 @@ class MarketQX:
                 return
 
             if message.startswith("0"):
-                # Engine.IO handshake completed.
                 ws.send("40")
                 return
 
             if message == "40":
                 self.connected = True
+                self.transport_connected = True
                 self.last_success = int(time.time())
+
                 self._send_event("instruments/list", {})
                 self._subscribe_targets()
                 return
 
             if message.startswith("42"):
                 packet = json.loads(message[2:])
+
                 if isinstance(packet, list) and len(packet) >= 2:
                     event = packet[0]
                     payload = packet[1]
 
-                    if "instrument" in str(event).lower() or "list" in str(event).lower():
+                    if (
+                        "instrument" in str(event).lower()
+                        or "list" in str(event).lower()
+                    ):
                         if isinstance(payload, dict):
                             items = payload.get(
                                 "instruments",
-                                payload.get("symbols", payload.get("data", []))
+                                payload.get(
+                                    "symbols",
+                                    payload.get("data", [])
+                                )
                             )
+
                             if isinstance(items, list):
                                 self.symbols = [
                                     x.get("symbol", x.get("asset"))
                                     for x in items
                                     if isinstance(x, dict)
                                 ]
+
                         self._subscribe_targets()
 
-                    ticks = self._extract_ticks(payload)
-                    for pair, price, stamp in ticks:
-                        self.last_prices[pair] = price
-                        self.last_success = int(time.time())
-                        for callback in list(self.callbacks):
-                            try:
-                                callback(pair, price, stamp)
-                            except Exception:
-                                log.exception("Tick callback failed")
+                    for tick in self._extract_ticks(payload):
+                        self._handle_tick(*tick)
+
                 return
 
-            # Some servers send raw JSON instead of Socket.IO events.
             try:
                 payload = json.loads(message)
-            except ValueError:
+            except (ValueError, TypeError):
                 return
 
-            for pair, price, stamp in self._extract_ticks(payload):
-                self.last_prices[pair] = price
-                self.last_success = int(time.time())
-                for callback in list(self.callbacks):
-                    callback(pair, price, stamp)
+            for tick in self._extract_ticks(payload):
+                self._handle_tick(*tick)
 
         except Exception as exc:
             self.last_error = "Packet parse error: " + str(exc)
-            log.debug("Ignored packet: %s", exc)
+            log.warning("%s", self.last_error)
 
     def _run(self):
         while not self.stop_event.is_set():
-            try:
-                self.connected = False
-                self.subscribed.clear()
 
+            self.last_attempt = int(time.time())
+            self.transport_connected = False
+            self.connected = False
+            self.subscribed.clear()
+
+            try:
                 self.ws = websocket.WebSocketApp(
                     WS_URL,
                     on_open=self._on_open,
@@ -216,50 +259,72 @@ class MarketQX:
 
             except Exception as exc:
                 self.last_error = str(exc)
-                log.exception("WebSocket worker failed")
+                log.exception("Feed worker failed")
 
             self.connected = False
+            self.transport_connected = False
+
             if not self.stop_event.is_set():
-                self.stop_event.wait(10)
+                self.stop_event.wait(20)
 
     def connect(self):
         if self.thread and self.thread.is_alive():
             return True
 
         self.stop_event.clear()
+
         self.thread = threading.Thread(
             target=self._run,
             daemon=True,
             name="marketqx-websocket"
         )
         self.thread.start()
+
         return True
 
     def available_quotex_symbols(self):
         return list(self.symbols)
 
     def load_history(self, symbol, limit=100):
-        # Public stream adapter does not provide verified history.
         return []
 
     def status(self):
+        if self.feed_blocked:
+            state = "FEED BLOCKED"
+        elif self.last_success is None:
+            state = "CONNECTING"
+        elif not self.transport_connected:
+            state = "DISCONNECTED"
+        else:
+            state = "CONNECTED"
+
         return {
             "connected": self.connected,
-            "transport_connected": self.connected,
+            "transport_connected": self.transport_connected,
+            "feed_blocked": self.feed_blocked,
+            "state": state,
             "last_error": self.last_error,
             "last_success": self.last_success,
+            "last_attempt": self.last_attempt,
             "symbol_count": len(self.symbols),
             "provider": "MarketQX public WebSocket (experimental)",
-            "venue": "unverified OTC feed",
+            "venue": "Unverified OTC feed",
             "timeframe": "1m",
             "live_stream": self.connected,
             "subscribed": sorted(self.subscribed),
-            "note": "Not an official Quotex API; feed compatibility is not guaranteed"
+            "prices": dict(self.last_prices),
+            "note": (
+                "Not an official Quotex API. "
+                "No verified feed means no valid signal."
+            )
         }
 
     def close(self):
         self.stop_event.set()
+
         self.connected = False
+        self.transport_connected = False
+
         try:
             if self.ws:
                 self.ws.close()
