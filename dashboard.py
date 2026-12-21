@@ -6,207 +6,238 @@ import time
 import threading
 import logging
 
-from collections import deque
 from flask import Flask, jsonify, render_template_string
-
 from candle_store import CandleStore, MultiFeed
 from scan import analyze_pair
 
 PORT = int(os.getenv("PORT", "10000"))
 PERIOD = 60
 MIN_CANDLES = 8
-SCAN_INTERVAL = 5
-MIN_CONFIDENCE = 58
 FRESH_SECONDS = 90
+SCAN_INTERVAL = 5
 
 logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO"),
+    level=logging.INFO,
     format="%(asctime)s %(levelname)s: %(message)s"
 )
-log = logging.getLogger("AUDCHF_OTC")
+log = logging.getLogger("QX_3_PAIR")
 
 app = Flask(__name__)
 store = CandleStore()
 
-lock = threading.RLock()
 feed = None
+lock = threading.RLock()
 
-state = {
-    "connection": "STARTING",
-    "provider": "Waiting for AUDCHF OTC feed",
-    "pair": "AUDCHF OTC",
-    "busy": False,
-    "signal": "WAIT",
-    "confidence": 0,
-    "agreement": 0,
-    "candles": 0,
-    "completed_candles": 0,
-    "ticks": 0,
-    "ready": 0,
-    "scanned": 0,
-    "latest": [],
-    "history": deque(maxlen=20),
-    "message": "Waiting for real AUDCHF OTC live data",
-    "feed_error": None
+PAIRS = [
+    {
+        "id": "AUDCHF",
+        "name": "AUD/CHF",
+        "symbol": "AUDCHF",
+        "otc": False
+    },
+    {
+        "id": "AUDCHF_OTC",
+        "name": "AUD/CHF (OTC)",
+        "symbol": "AUDCHF_OTC",
+        "otc": True
+    },
+    {
+        "id": "USDBDT_OTC",
+        "name": "USD/BDT (OTC)",
+        "symbol": "USDBDT_OTC",
+        "otc": True
+    }
+]
+
+results = {
+    p["id"]: {
+        "name": p["name"],
+        "signal": "WAIT",
+        "confidence": 0,
+        "candles": 0,
+        "ticks": 0,
+        "status": "WAIT",
+        "message": "Press START to check"
+    }
+    for p in PAIRS
 }
 
-
 HTML = r"""
-<!doctype html>
+<!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AUDCHF OTC QX QUANT</title>
+<meta name="viewport"
+ content="width=device-width,initial-scale=1">
+<title>QX QUANT 3 PAIR</title>
 <style>
 *{box-sizing:border-box}
 body{
- margin:0;background:#080e1b;color:white;
+ margin:0;background:#08111f;color:#fff;
  font-family:Arial,sans-serif
 }
 header{
- background:#101c31;text-align:center;padding:20px
+ background:#12233b;padding:20px;
+ text-align:center
 }
-h1{color:#32c8ff;margin:0}
-main{max-width:700px;margin:auto;padding:14px}
+h1{color:#36c9ff;margin:0}
+main{max-width:650px;margin:auto;padding:14px}
 .card{
- background:#111e33;border:1px solid #253b5c;
- border-radius:15px;padding:16px;margin-bottom:14px
+ background:#14243a;border:1px solid #294361;
+ border-radius:15px;padding:16px;margin-bottom:13px
+}
+.pair{
+ display:flex;align-items:center;
+ justify-content:space-between;gap:10px
 }
 .signal{
- text-align:center;font-size:55px;font-weight:bold;
- padding:25px;background:#192a40;border-radius:12px;
- color:#ffc857
+ font-size:25px;font-weight:bold;
+ padding:9px 14px;border-radius:9px;
+ background:#25364c;color:#ffc857;
+ min-width:90px;text-align:center
 }
-.UP{color:#00e5a0!important}
-.DOWN{color:#ff536b!important}
-.WAIT{color:#ffc857!important}
+.UP{color:#00e5a0}
+.DOWN{color:#ff526b}
+.WAIT{color:#ffc857}
 button{
- width:100%;padding:17px;border:0;border-radius:12px;
- color:white;font-size:18px;background:#087ef5;
- margin-top:14px
+ width:100%;padding:18px;border:0;
+ border-radius:12px;background:#087df5;
+ color:white;font-size:20px;font-weight:bold
 }
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-.stat{background:#0b172a;padding:13px;border-radius:10px}
-small{color:#8da6c5}
-strong{display:block;font-size:20px;margin-top:6px}
-.note{font-size:12px;color:#95abc8;line-height:1.7}
-.bar{height:10px;background:#263750;border-radius:10px;overflow:hidden}
-.bar span{display:block;height:100%;width:0;background:#08c995}
+button:disabled{opacity:.6}
+small{color:#9bb1cc}
+.info{font-size:13px;color:#a9bdd6;line-height:1.6}
+.grid{
+ display:grid;grid-template-columns:1fr 1fr;
+ gap:10px;margin-top:12px
+}
+.stat{background:#0b192b;padding:12px;border-radius:9px}
+.stat b{display:block;margin-top:5px;font-size:18px}
 </style>
 </head>
 <body>
 <header>
-<h1>QUOTEX AI ULTRA</h1>
-<p>AUDCHF OTC • M1 • 8 CANDLE ENGINE</p>
-<p id="connection">STARTING</p>
+<h1>QUOTEX 3 PAIR AI</h1>
+<p>M1 • 8 CANDLE ANALYSIS</p>
+<div id="connection">STARTING...</div>
 </header>
 
 <main>
 <section class="card">
-<div class="note">SELECTED MARKET</div>
-<h2 style="text-align:center">AUDCHF OTC</h2>
-<div id="signal" class="signal WAIT">WAIT</div>
-<p id="message" class="note">Waiting for live OTC data</p>
-<button id="start" onclick="startBot()">⭐ START / GENERATE</button>
+<h3>THREE MARKET SIGNALS</h3>
+
+<div id="pairs"></div>
+
+<br>
+<button id="start" onclick="startScan()">
+⭐ START / GENERATE
+</button>
+<p class="info" id="message">
+Press START to scan all three pairs.
+</p>
 </section>
 
 <section class="card">
-<h3>LIVE MARKET STATUS</h3>
+<h3>LIVE DATA STATUS</h3>
 <div class="grid">
-<div class="stat"><small>Market</small><strong>AUDCHF OTC</strong></div>
-<div class="stat"><small>Timeframe</small><strong>M1</strong></div>
-<div class="stat"><small>Live ticks</small><strong id="ticks">0</strong></div>
-<div class="stat"><small>Saved candles</small><strong id="candles">0</strong></div>
-<div class="stat"><small>Completed candles</small><strong id="completed">0 / 8</strong></div>
-<div class="stat"><small>Fresh feed</small><strong id="fresh">NO</strong></div>
+ <div class="stat">
+  <small>Live ticks</small>
+  <b id="ticks">0</b>
+ </div>
+ <div class="stat">
+  <small>Saved candles</small>
+  <b id="candles">0</b>
+ </div>
 </div>
 </section>
 
-<section class="card">
-<h3>8 CANDLE ANALYSIS</h3>
-<div id="count">0 / 8</div>
-<div class="bar"><span id="bar"></span></div>
-<p id="details" class="note">Waiting for AUDCHF OTC candles</p>
-</section>
-
-<section class="card">
-<h3>SIGNAL DETAILS</h3>
-<div class="grid">
-<div class="stat"><small>Confidence score</small><strong id="confidence">--</strong></div>
-<div class="stat"><small>Agreement</small><strong id="agreement">--</strong></div>
-</div>
-</section>
-
-<section class="card">
-<h3>RECENT SIGNAL HISTORY</h3>
-<p id="history" class="note">No signals yet</p>
-</section>
-
-<section class="card note">
-SIGNAL ONLY • NO AUTO TRADING.<br>
-Only genuine AUDCHF OTC data is accepted.
-Normal Forex AUDCHF and AUDCAD are rejected.
+<section class="card info">
+<b>ENGINE</b><br>
+M1 timeframe • 8 completed candles<br>
+Separate analysis for every pair.<br><br>
+SIGNAL ONLY — NO AUTO TRADING.<br>
 Confidence is a technical score, not a guarantee.
 </section>
 </main>
 
 <script>
-const $ = id => document.getElementById(id);
+const names = [
+ ["AUDCHF","AUD/CHF"],
+ ["AUDCHF_OTC","AUD/CHF (OTC)"],
+ ["USDBDT_OTC","USD/BDT (OTC)"]
+];
+
+function draw(data){
+ const root=document.getElementById("pairs");
+ root.innerHTML="";
+
+ names.forEach(([id,name])=>{
+  const x=data.results[id] || {};
+  const signal=x.signal || "WAIT";
+
+  const card=document.createElement("div");
+  card.className="card";
+
+  const row=document.createElement("div");
+  row.className="pair";
+
+  const title=document.createElement("b");
+  title.textContent=name;
+
+  const badge=document.createElement("div");
+  badge.className="signal "+signal;
+  badge.textContent=signal;
+
+  row.append(title,badge);
+  card.append(row);
+
+  const info=document.createElement("p");
+  info.className="info";
+  info.textContent=
+    (x.message || "Waiting")+
+    " | Candles: "+(x.candles || 0)+"/8"+
+    " | Confidence: "+(x.confidence || 0)+"%";
+
+  card.append(info);
+  root.append(card);
+ });
+}
 
 async function refresh(){
  try{
-  const r = await fetch('/api/state',{cache:'no-store'});
-  const d = await r.json();
+  const r=await fetch("/api/state",{cache:"no-store"});
+  const d=await r.json();
 
-  $('connection').textContent =
-    d.connection + ' • ' + d.provider;
-
-  $('signal').textContent = d.signal || 'WAIT';
-  $('signal').className = 'signal ' + (d.signal || 'WAIT');
-
-  $('message').textContent = d.message || '';
-  $('details').textContent = d.feed_error || d.message || '';
-
-  $('ticks').textContent = d.ticks;
-  $('candles').textContent = d.candles;
-  $('completed').textContent = d.completed_candles + ' / 8';
-  $('count').textContent = d.completed_candles + ' / 8';
-  $('fresh').textContent = d.fresh ? 'YES' : 'NO';
-
-  $('bar').style.width =
-    (d.completed_candles / 8 * 100) + '%';
-
-  $('confidence').textContent =
-    d.confidence ? d.confidence + '%' : '--';
-
-  $('agreement').textContent =
-    d.agreement ? d.agreement : '--';
-
-  $('history').textContent =
-    (d.history || []).join(' | ') || 'No signals yet';
-
+  draw(d);
+  document.getElementById("connection").textContent=
+    d.connection || "UNKNOWN";
+  document.getElementById("ticks").textContent=
+    d.ticks || 0;
+  document.getElementById("candles").textContent=
+    d.candles || 0;
  }catch(e){
-  $('message').textContent = 'Dashboard error: ' + e.message;
+  document.getElementById("connection").textContent=
+    "DASHBOARD ERROR";
  }
 }
 
-async function startBot(){
- const b = $('start');
- b.disabled = true;
- b.textContent = 'CHECKING...';
+async function startScan(){
+ const b=document.getElementById("start");
+ b.disabled=true;
+ b.textContent="SCANNING THREE PAIRS...";
 
  try{
-  const r = await fetch('/api/start',{method:'POST'});
-  const d = await r.json();
-  $('message').textContent = d.message;
-  await fetch('/api/scan',{method:'POST'});
+  const r=await fetch("/api/start",{method:"POST"});
+  const d=await r.json();
+  document.getElementById("message").textContent=d.message;
+
+  await fetch("/api/scan",{method:"POST"});
   await refresh();
  }catch(e){
-  $('message').textContent = e.message;
+  document.getElementById("message").textContent=e.message;
  }finally{
-  b.disabled = false;
-  b.textContent = '⭐ START / GENERATE';
+  b.disabled=false;
+  b.textContent="⭐ START / GENERATE";
  }
 }
 
@@ -218,166 +249,140 @@ setInterval(refresh,2500);
 """
 
 
-def normalize_symbol(value):
+def normalize(value):
     return "".join(
-        ch for ch in str(value).upper()
-        if ch.isalnum()
+        c for c in str(value).upper()
+        if c.isalnum()
     )
 
 
-def find_audchf_otc(assets):
-    for pair in assets:
-        if normalize_symbol(pair) == "AUDCHFOTC":
-            return pair
-    return None
-
-
-def get_fresh_tick(pair, feed_status):
-    if not pair:
-        return False
-
-    last_ticks = feed_status.get("last_tick", {})
-    if not isinstance(last_ticks, dict):
-        return False
-
+def fresh_tick(symbol, status):
+    ticks = status.get("last_tick", {})
     now = time.time()
 
-    for symbol, stamp in last_ticks.items():
-        if normalize_symbol(symbol) != normalize_symbol(pair):
+    for name, stamp in ticks.items():
+        if normalize(name) != normalize(symbol):
             continue
 
         try:
             stamp = float(stamp)
             if stamp > 100000000000:
                 stamp /= 1000
-
             return 0 <= now - stamp <= FRESH_SECONDS
-        except (TypeError, ValueError):
+        except Exception:
             return False
 
     return False
 
 
-def run_scan():
-    with lock:
-        if state["busy"]:
-            return False, "Scan already running"
-        state["busy"] = True
+def scan_one(pair, fs):
+    name = pair["name"]
+    symbol = pair["symbol"]
 
-    try:
-        fs = feed.status() if feed else {}
-        assets = store.assets()
-        pair = find_audchf_otc(assets)
+    if pair["otc"]:
+        return {
+            "name": name,
+            "signal": "WAIT",
+            "confidence": 0,
+            "candles": 0,
+            "ticks": 0,
+            "status": "WAIT",
+            "message": "OTC FEED NOT CONNECTED"
+        }
 
-        if not pair:
-            with lock:
-                state.update({
-                    "signal": "WAIT",
-                    "confidence": 0,
-                    "agreement": 0,
-                    "candles": 0,
-                    "completed_candles": 0,
-                    "ticks": 0,
-                    "ready": 0,
-                    "scanned": len(assets),
-                    "latest": [],
-                    "message": (
-                        "WAIT — AUDCHF OTC LIVE DATA NOT FOUND. "
-                        "Other Forex pairs are rejected."
-                    ),
-                    "provider": fs.get("provider", "No OTC feed")
-                })
-            return False, state["message"]
+    assets = store.assets()
+    actual = next(
+        (x for x in assets
+         if normalize(x) == normalize(symbol)),
+        None
+    )
 
-        fresh = get_fresh_tick(pair, fs)
+    if not actual:
+        return {
+            "name": name,
+            "signal": "WAIT",
+            "confidence": 0,
+            "candles": 0,
+            "ticks": 0,
+            "status": "WAIT",
+            "message": "AUD/CHF Forex pair not found"
+        }
 
-        if not fresh:
-            with lock:
-                state.update({
-                    "signal": "WAIT",
-                    "confidence": 0,
-                    "agreement": 0,
-                    "candles": 0,
-                    "completed_candles": 0,
-                    "ticks": 0,
-                    "ready": 0,
-                    "latest": [],
-                    "message": "WAIT — AUDCHF OTC live tick is not fresh"
-                })
-            return False, state["message"]
+    if not fresh_tick(actual, fs):
+        return {
+            "name": name,
+            "signal": "WAIT",
+            "confidence": 0,
+            "candles": 0,
+            "ticks": 0,
+            "status": "WAIT",
+            "message": "No fresh live tick"
+        }
 
-        rows = store.get_candles(
-            pair, PERIOD, 120, True
-        )
+    candles = store.get_candles(
+        actual, PERIOD, 120, True
+    )
 
-        count = len(rows)
+    count = len(candles)
 
-        if count < MIN_CANDLES:
-            with lock:
-                state.update({
-                    "signal": "WAIT",
-                    "confidence": 0,
-                    "agreement": 0,
-                    "candles": count,
-                    "completed_candles": min(count, 8),
-                    "ticks": fs.get("ticks_received", 0),
-                    "ready": 0,
-                    "latest": [],
-                    "message": (
-                        "WAIT — collecting completed AUDCHF OTC "
-                        f"M1 candles: {count}/8"
-                    )
-                })
-            return False, state["message"]
+    if count < MIN_CANDLES:
+        return {
+            "name": name,
+            "signal": "WAIT",
+            "confidence": 0,
+            "candles": count,
+            "ticks": fs.get("ticks_received", 0),
+            "status": "WAIT",
+            "message": "Collecting completed M1 candles"
+        }
 
-        item = analyze_pair(
-            pair,
-            store,
-            period=PERIOD
-        )
+    item = analyze_pair(
+        actual, store, period=PERIOD
+    )
 
-        signal = str(item.get("signal", "WAIT")).upper()
-        confidence = float(item.get("confidence", 0) or 0)
+    signal = str(item.get("signal", "WAIT")).upper()
+    confidence = float(item.get("confidence", 0) or 0)
 
-        if signal not in ("UP", "DOWN") or confidence < MIN_CONFIDENCE:
-            signal = "WAIT"
+    if signal not in ("UP", "DOWN"):
+        signal = "WAIT"
 
-        agreement = item.get("agreement", 0) or 0
+    return {
+        "name": name,
+        "signal": signal,
+        "confidence": round(confidence, 1),
+        "candles": count,
+        "ticks": fs.get("ticks_received", 0),
+        "status": item.get("status", "WAIT"),
+        "message": item.get("note", "Analysis complete")
+    }
 
-        with lock:
-            state.update({
-                "signal": signal,
-                "confidence": round(confidence, 1) if signal != "WAIT" else 0,
-                "agreement": round(float(agreement), 1),
-                "candles": count,
-                "completed_candles": 8,
-                "ticks": fs.get("ticks_received", 0),
-                "ready": 1,
-                "scanned": 1,
-                "latest": [item],
-                "provider": fs.get("provider", "Unknown"),
-                "message": item.get("note", "Analysis complete")
-            })
 
-            if signal in ("UP", "DOWN"):
-                state["history"].appendleft(
-                    f"AUDCHF OTC {signal} {confidence:.1f}%"
-                )
+def run_all():
+    global results
 
-        return True, state["message"]
+    fs = feed.status() if feed else {}
 
-    except Exception as exc:
-        log.exception("AUDCHF scan error")
-        with lock:
-            state.update({
+    new_results = {}
+
+    for pair in PAIRS:
+        try:
+            new_results[pair["id"]] = scan_one(pair, fs)
+        except Exception as exc:
+            log.exception("Pair scan failed: %s", pair["name"])
+            new_results[pair["id"]] = {
+                "name": pair["name"],
                 "signal": "WAIT",
-                "message": "Scan error: " + str(exc)[:150]
-            })
-        return False, state["message"]
+                "confidence": 0,
+                "candles": 0,
+                "ticks": 0,
+                "status": "ERROR",
+                "message": str(exc)[:120]
+            }
 
-    finally:
-        with lock:
-            state["busy"] = False
+    with lock:
+        results = new_results
+
+    return new_results
 
 
 @app.route("/")
@@ -387,31 +392,23 @@ def home():
 
 @app.route("/health")
 def health():
-    return jsonify(status="ok", market="AUDCHF OTC")
+    return jsonify(status="ok")
 
 
 @app.route("/api/state")
 def api_state():
     fs = feed.status() if feed else {}
-    assets = store.assets()
-    pair = find_audchf_otc(assets)
-    fresh = get_fresh_tick(pair, fs)
 
-    with lock:
-        payload = dict(state)
-        payload["history"] = list(state["history"])
-        payload["server_time"] = int(time.time())
-        payload["fresh"] = fresh
-        payload["feed"] = fs
-
-        if not pair:
-            payload["connection"] = "OTC DATA NOT FOUND"
-        else:
-            payload["connection"] = (
-                "CONNECTED" if fresh else "NO FRESH OTC TICK"
-            )
-
-        return jsonify(payload)
+    return jsonify({
+        "connection": (
+            "CONNECTED" if fs.get("connected")
+            else "WAITING FOR FEED"
+        ),
+        "provider": fs.get("provider", "Not connected"),
+        "ticks": fs.get("ticks_received", 0),
+        "candles": store.count(),
+        "results": results
+    })
 
 
 @app.route("/api/start", methods=["POST"])
@@ -419,23 +416,26 @@ def api_start():
     if not feed:
         return jsonify(
             ok=False,
-            message="Feed is starting; retry shortly"
+            message="Feed is starting"
         ), 503
 
     try:
         feed.start(store)
         return jsonify(
             ok=True,
-            message="AUDCHF OTC feed check requested"
+            message="Checking all three pairs"
         )
     except Exception as exc:
-        return jsonify(ok=False, message=str(exc)), 503
+        return jsonify(
+            ok=False,
+            message=str(exc)
+        ), 503
 
 
 @app.route("/api/scan", methods=["POST"])
 def api_scan():
-    ok, message = run_scan()
-    return jsonify(ok=ok, message=message)
+    data = run_all()
+    return jsonify(ok=True, results=data)
 
 
 def feed_worker():
@@ -444,40 +444,32 @@ def feed_worker():
     while True:
         try:
             feed = MultiFeed(
-                assets=[],
+                assets=["AUDCHF"],
                 periods=[PERIOD]
             )
             feed.start(store)
 
-            log.info("Feed started; accepting AUDCHF OTC only")
+            log.info("Forex feed started")
 
             while True:
-                fs = feed.status()
-                with lock:
-                    state["feed_error"] = fs.get("last_error")
-                time.sleep(3)
+                time.sleep(5)
 
-        except Exception as exc:
-            log.exception("Feed worker failed")
-            with lock:
-                state["connection"] = "ERROR"
-                state["feed_error"] = str(exc)[:180]
-
+        except Exception:
+            log.exception("Feed worker error")
             try:
                 if feed:
                     feed.stop()
             except Exception:
                 pass
-
-            time.sleep(12)
+            time.sleep(10)
 
 
 def scanner_worker():
     while True:
         try:
-            run_scan()
+            run_all()
         except Exception:
-            log.exception("Scanner worker failed")
+            log.exception("Scanner error")
         time.sleep(SCAN_INTERVAL)
 
 
@@ -492,7 +484,7 @@ def main():
         daemon=True
     ).start()
 
-    log.info("AUDCHF OTC dashboard starting on %s", PORT)
+    log.info("QX 3 PAIR DASHBOARD STARTING")
 
     app.run(
         host="0.0.0.0",
