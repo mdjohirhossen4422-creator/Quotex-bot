@@ -7,48 +7,39 @@ import threading
 import logging
 
 from collections import deque
-from flask import Flask, jsonify, render_template_string, request
+from flask import Flask, jsonify, render_template_string
 
 from candle_store import CandleStore, MultiFeed
 from scan import analyze_pair
+
+# ==============================
+# CONFIGURATION
+# ==============================
+
+PORT = int(os.getenv("PORT", "10000"))
+PERIOD = 60
+SCAN_INTERVAL = 5
+MIN_CANDLES = 8
+MIN_CONFIDENCE = 60
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s"
 )
 
-log = logging.getLogger("QUOTEX_AI_ULTRA")
+log = logging.getLogger("QUOTEX_ULTRA")
 
 app = Flask(__name__)
 
-PORT = int(os.getenv("PORT", "10000"))
-PERIOD = 60
-SCAN_INTERVAL = 5
-
-TARGET_PAIRS = [
-    "AUDCHF_otc",
-    "EURUSD_otc",
-    "GBPUSD_otc",
-    "USDJPY_otc",
-    "EURGBP_otc",
-    "NZDUSD_otc",
-    "USDCAD_otc",
-    "USDCHF_otc",
-    "AUDUSD_otc",
-    "EURJPY_otc",
-    "GBPJPY_otc",
-    "CHFJPY_otc",
-]
-
 store = CandleStore()
-feed = None
 
 lock = threading.RLock()
 
 state = {
     "connection": "STARTING",
+    "auto_analysis": True,
     "busy": False,
-    "engine": "QUOTEX AI ULTRA 100 SENSOR",
+    "engine": "100 SENSOR HYBRID",
     "sensor_count": 100,
     "timeframe": "M1",
     "pair_count": 0,
@@ -56,88 +47,184 @@ state = {
     "ticks": 0,
     "ready": 0,
     "scanned": 0,
+    "completed_candles": 0,
     "signal": "WAIT",
     "latest": [],
-    "history": deque(maxlen=100),
-    "message": "Waiting for real market data",
+    "history": deque(maxlen=30),
+    "message": "Waiting for real OTC market data",
     "last_update": None,
 }
 
+# ==============================
+# DASHBOARD DESIGN
+# ==============================
 
 HTML = r"""
 <!DOCTYPE html>
 <html>
 <head>
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta charset="UTF-8">
+<meta name="viewport"
+ content="width=device-width, initial-scale=1">
+
 <title>QUOTEX AI ULTRA</title>
 
 <style>
 *{box-sizing:border-box}
+
 body{
-    margin:0;
-    background:#080d18;
-    color:white;
-    font-family:Arial,sans-serif;
+ margin:0;
+ background:#080e1b;
+ color:#fff;
+ font-family:Arial,sans-serif;
 }
+
 header{
-    padding:20px 12px;
-    text-align:center;
-    background:#101b30;
-    border-bottom:1px solid #243654;
+ text-align:center;
+ padding:22px 10px;
+ background:#101c31;
+ border-bottom:1px solid #263c5d;
 }
-h1{margin:0;color:#39c5ff;font-size:25px}
-.sub{color:#9baec8;font-size:12px;margin-top:8px}
-.container{padding:14px;max-width:900px;margin:auto}
+
+h1{
+ margin:0;
+ color:#32c8ff;
+ font-size:27px;
+ letter-spacing:1px;
+}
+
+.subtitle{
+ color:#8fa9ca;
+ font-size:12px;
+ margin-top:8px;
+}
+
+.container{
+ max-width:850px;
+ margin:auto;
+ padding:14px;
+}
+
 .card{
-    background:#111d31;
-    border:1px solid #243b5c;
-    border-radius:14px;
-    padding:16px;
-    margin-bottom:13px;
+ background:#111e33;
+ border:1px solid #253b5c;
+ border-radius:15px;
+ padding:16px;
+ margin-bottom:14px;
 }
+
 .signal{
-    text-align:center;
-    font-size:48px;
-    font-weight:bold;
-    padding:25px 5px;
-    border-radius:12px;
-    background:#18253a;
+ background:#192a40;
+ border-radius:13px;
+ text-align:center;
+ padding:25px 10px;
+ font-size:52px;
+ font-weight:bold;
+ color:#ffc857;
 }
-.UP{color:#00e59b}
-.DOWN{color:#ff526b}
-.WAIT{color:#ffc857}
+
+.UP{color:#00e5a0!important}
+.DOWN{color:#ff536b!important}
+.WAIT{color:#ffc857!important}
+
+.status{
+ display:inline-block;
+ padding:7px 13px;
+ border-radius:20px;
+ background:#143d35;
+ color:#00e5a0;
+ font-size:12px;
+}
+
 button{
-    width:100%;
-    padding:17px;
-    background:#087ef5;
-    color:white;
-    font-size:18px;
-    font-weight:bold;
-    border:0;
-    border-radius:12px;
-    margin-top:12px;
+ width:100%;
+ padding:17px;
+ border:0;
+ border-radius:12px;
+ color:white;
+ font-size:18px;
+ font-weight:bold;
+ background:#087ef5;
+ margin-top:14px;
+ cursor:pointer;
 }
-button:disabled{opacity:.6}
+
+button:disabled{opacity:.5}
+
 .grid{
-    display:grid;
-    grid-template-columns:1fr 1fr;
-    gap:10px;
+ display:grid;
+ grid-template-columns:1fr 1fr;
+ gap:10px;
 }
+
 .stat{
-    background:#0b1526;
-    padding:13px;
-    border-radius:10px;
+ background:#0b172a;
+ padding:14px;
+ border-radius:11px;
 }
-.stat small{color:#8da6c5}
-.stat strong{display:block;font-size:20px;margin-top:7px}
-table{width:100%;border-collapse:collapse;font-size:13px}
-td,th{
-    padding:11px 5px;
-    border-bottom:1px solid #26364d;
-    text-align:left;
+
+.stat small{
+ color:#8da6c5;
+ font-size:12px;
 }
+
+.stat strong{
+ display:block;
+ font-size:21px;
+ margin-top:8px;
+}
+
+.progress{
+ height:12px;
+ background:#263750;
+ border-radius:20px;
+ overflow:hidden;
+ margin-top:12px;
+}
+
+.bar{
+ height:100%;
+ width:0%;
+ background:#08c995;
+ transition:.3s;
+}
+
+table{
+ width:100%;
+ border-collapse:collapse;
+ font-size:13px;
+}
+
+th,td{
+ padding:12px 5px;
+ text-align:left;
+ border-bottom:1px solid #293b54;
+}
+
 th{color:#8da6c5}
-.note{font-size:12px;color:#9aabc2;line-height:1.6}
+
+.note{
+ font-size:12px;
+ color:#95abc8;
+ line-height:1.7;
+}
+
+.section-title{
+ font-size:16px;
+ margin:0 0 15px;
+}
+
+footer{
+ text-align:center;
+ color:#8399b6;
+ font-size:11px;
+ padding:15px;
+}
+
+@media(max-width:380px){
+ h1{font-size:23px}
+ .signal{font-size:43px}
+}
 </style>
 </head>
 
@@ -145,217 +232,400 @@ th{color:#8da6c5}
 
 <header>
 <h1>QUOTEX AI ULTRA</h1>
-<div class="sub">100 SENSOR HYBRID • OTC • M1</div>
+<div class="subtitle">
+100 SENSOR HYBRID • OTC MARKET • M1
+</div>
+<br>
+<span class="status" id="auto">AUTO ANALYSIS ON</span>
 </header>
 
 <div class="container">
 
 <div class="card">
-<div style="text-align:center;color:#9baec8">LATEST SIGNAL</div>
-<div id="signal" class="signal WAIT">WAIT</div>
-<div id="pair" style="text-align:center;margin-top:12px">
+
+<div style="text-align:center;color:#8fa9ca">
+LATEST SIGNAL
+</div>
+
+<div id="signal" class="signal WAIT">
+WAIT
+</div>
+
+<div id="pair"
+ style="text-align:center;margin-top:13px">
 Waiting for market data
 </div>
-<button id="start" onclick="startScan()">⭐ START / GENERATE</button>
+
+<button id="start" onclick="startScan()">
+⭐ START / GENERATE
+</button>
+
 </div>
 
 <div class="card">
+
+<h3 class="section-title">MARKET STATUS</h3>
+
 <div class="grid">
+
 <div class="stat">
 <small>Connection</small>
 <strong id="connection">STARTING</strong>
 </div>
+
 <div class="stat">
 <small>Timeframe</small>
 <strong>M1</strong>
 </div>
+
 <div class="stat">
 <small>Market Pairs</small>
 <strong id="pairs">0</strong>
 </div>
+
 <div class="stat">
 <small>Total Candles</small>
 <strong id="candles">0</strong>
 </div>
-<div class="stat">
-<small>Ready Pairs</small>
-<strong id="ready">0</strong>
-</div>
+
 <div class="stat">
 <small>Ticks</small>
 <strong id="ticks">0</strong>
 </div>
+
+<div class="stat">
+<small>Ready Pairs</small>
+<strong id="ready">0</strong>
+</div>
+
 </div>
 </div>
 
 <div class="card">
-<h3>AI SENSOR ANALYSIS</h3>
+
+<h3 class="section-title">
+AUTO 8 CANDLE ANALYSIS
+</h3>
+
 <div class="grid">
+
 <div class="stat">
-<small>Sensor Count</small>
+<small>Candle Progress</small>
+<strong id="candle-count">0 / 8</strong>
+</div>
+
+<div class="stat">
+<small>AI Sensors</small>
 <strong>100</strong>
 </div>
+
+</div>
+
+<div class="progress">
+<div class="bar" id="bar"></div>
+</div>
+
+<p class="note" id="message">
+Waiting for real completed candles...
+</p>
+
+</div>
+
+<div class="card">
+
+<h3 class="section-title">
+AI SIGNAL DETAILS
+</h3>
+
+<div class="grid">
+
+<div class="stat">
+<small>Confidence</small>
+<strong id="confidence">--</strong>
+</div>
+
+<div class="stat">
+<small>Agreement</small>
+<strong id="agreement">--</strong>
+</div>
+
 <div class="stat">
 <small>Scanned Pairs</small>
 <strong id="scanned">0</strong>
 </div>
+
+<div class="stat">
+<small>Priority Pair</small>
+<strong>AUD/CHF OTC</strong>
 </div>
-<p class="note" id="message">Waiting for real market data...</p>
+
+</div>
 </div>
 
 <div class="card">
-<h3>LIVE SIGNALS</h3>
+
+<h3 class="section-title">
+LIVE OTC SIGNALS
+</h3>
+
 <table>
 <thead>
-<tr><th>PAIR</th><th>SIGNAL</th><th>CONFIDENCE</th></tr>
+<tr>
+<th>PAIR</th>
+<th>SIGNAL</th>
+<th>CONFIDENCE</th>
+</tr>
 </thead>
+
 <tbody id="signals">
-<tr><td colspan="3">No signal yet</td></tr>
+<tr>
+<td colspan="3">Waiting for market data</td>
+</tr>
 </tbody>
 </table>
+
 </div>
 
 <div class="card">
-<h3>RECENT HISTORY</h3>
-<div id="history" class="note">No history yet</div>
+
+<h3 class="section-title">
+RECENT HISTORY
+</h3>
+
+<div id="history" class="note">
+No signal history
+</div>
+
 </div>
 
 <div class="card">
 <p class="note">
-Signal-only dashboard. No automatic trading.
+SIGNAL ONLY • NO AUTOMATIC TRADING.
+
 Confidence is a technical estimate, not a guarantee.
-Only verified market feed data can generate signals.
+Signals require real market feed data.
+Eight candles are a minimum analysis threshold,
+not a guarantee of accuracy.
 </p>
 </div>
 
 </div>
 
+<footer>
+QUOTEX AI ULTRA • M1 OTC
+</footer>
+
 <script>
+
 async function refresh(){
-    try{
-        const r=await fetch('/api/state');
-        const d=await r.json();
 
-        document.getElementById('connection').textContent=d.connection;
-        document.getElementById('pairs').textContent=d.pair_count;
-        document.getElementById('candles').textContent=d.candles;
-        document.getElementById('ready').textContent=d.ready;
-        document.getElementById('ticks').textContent=d.ticks;
-        document.getElementById('scanned').textContent=d.scanned;
-        document.getElementById('message').textContent=d.message;
+ try{
 
-        const s=document.getElementById('signal');
-        s.textContent=d.signal || 'WAIT';
-        s.className='signal '+(d.signal || 'WAIT');
+  const response = await fetch('/api/state');
+  const d = await response.json();
 
-        if(d.latest && d.latest.length){
-            document.getElementById('pair').textContent=
-                d.latest[0].pair || '';
-        }
+  document.getElementById('connection').textContent =
+    d.connection;
 
-        let html='';
-        for(const x of (d.latest || [])){
-            html+=`<tr>
-            <td>${x.pair}</td>
-            <td class="${x.signal}">${x.signal}</td>
-            <td>${x.confidence}%</td>
-            </tr>`;
-        }
-        document.getElementById('signals').innerHTML=
-            html || '<tr><td colspan="3">Waiting for data</td></tr>';
+  document.getElementById('pairs').textContent =
+    d.pair_count;
 
-        document.getElementById('history').textContent=
-            (d.history || []).join(' | ') || 'No history yet';
+  document.getElementById('candles').textContent =
+    d.candles;
 
-    }catch(e){
-        document.getElementById('message').textContent=
-            'Dashboard connection error';
-    }
+  document.getElementById('ticks').textContent =
+    d.ticks;
+
+  document.getElementById('ready').textContent =
+    d.ready;
+
+  document.getElementById('scanned').textContent =
+    d.scanned;
+
+  document.getElementById('candle-count').textContent =
+    d.completed_candles + ' / 8';
+
+  document.getElementById('bar').style.width =
+    Math.min(100,d.completed_candles / 8 * 100) + '%';
+
+  document.getElementById('message').textContent =
+    d.message;
+
+  document.getElementById('auto').textContent =
+    d.auto_analysis ? 'AUTO ANALYSIS ON' : 'AUTO ANALYSIS OFF';
+
+  const signal = document.getElementById('signal');
+
+  signal.textContent = d.signal || 'WAIT';
+  signal.className = 'signal ' + (d.signal || 'WAIT');
+
+  document.getElementById('pair').textContent =
+    d.latest.length ? d.latest[0].pair : 'No confirmed signal';
+
+  document.getElementById('confidence').textContent =
+    d.latest.length ? d.latest[0].confidence + '%' : '--';
+
+  document.getElementById('agreement').textContent =
+    d.latest.length && d.latest[0].agreement != null
+    ? d.latest[0].agreement + '%' : '--';
+
+  let rows = '';
+
+  for(const x of d.latest){
+
+   rows += `<tr>
+   <td>${x.pair}</td>
+   <td class="${x.signal}">${x.signal}</td>
+   <td>${x.confidence}%</td>
+   </tr>`;
+
+  }
+
+  document.getElementById('signals').innerHTML =
+    rows || '<tr><td colspan="3">WAITING</td></tr>';
+
+  document.getElementById('history').textContent =
+    d.history.join(' | ') || 'No signal history';
+
+ }catch(e){
+
+  document.getElementById('message').textContent =
+    'Dashboard connection error';
+
+ }
+
 }
 
 async function startScan(){
-    const b=document.getElementById('start');
-    b.disabled=true;
-    b.textContent='ANALYZING...';
 
-    try{
-        const r=await fetch('/api/scan',{method:'POST'});
-        const d=await r.json();
-        document.getElementById('message').textContent=d.message;
-        await refresh();
-    }catch(e){
-        document.getElementById('message').textContent='Scan failed';
-    }
+ const b = document.getElementById('start');
 
-    b.disabled=false;
-    b.textContent='⭐ START / GENERATE';
+ b.disabled = true;
+ b.textContent = 'ANALYZING...';
+
+ try{
+
+  const response = await fetch('/api/scan',{
+   method:'POST'
+  });
+
+  const data = await response.json();
+
+  document.getElementById('message').textContent =
+    data.message;
+
+  await refresh();
+
+ }catch(e){
+
+  document.getElementById('message').textContent =
+    'Scan failed';
+
+ }
+
+ b.disabled = false;
+ b.textContent = '⭐ START / GENERATE';
+
 }
 
 refresh();
 setInterval(refresh,3000);
+
 </script>
 
 </body>
 </html>
 """
 
-
-def get_candles_count():
-    try:
-        return int(store.count_candles())
-    except Exception:
-        return 0
-
-
-def get_ticks_count():
-    try:
-        return int(store.count_ticks())
-    except Exception:
-        return 0
-
+# ==============================
+# DATA HELPERS
+# ==============================
 
 def get_assets():
+
     try:
         assets = store.get_assets()
+
         if assets:
             return list(assets)
-    except Exception:
-        pass
+
+    except Exception as e:
+        log.warning("Asset error: %s", e)
+
     return []
 
 
+def get_candles(pair):
+
+    try:
+        return store.get_candles(
+            pair,
+            PERIOD,
+            limit=120
+        ) or []
+
+    except Exception as e:
+        log.warning("Candle error %s: %s", pair, e)
+        return []
+
+
+def get_count(method):
+
+    try:
+        return int(getattr(store, method)())
+    except Exception:
+        return 0
+
+
+# ==============================
+# AUTO ANALYSIS
+# ==============================
+
 def run_scan():
+
     with lock:
+
         if state["busy"]:
-            return False, "Scan already running"
+            return False, "Analysis already running"
 
         state["busy"] = True
 
     results = []
 
     try:
+
         assets = get_assets()
 
         if not assets:
+
             state["signal"] = "WAIT"
-            state["message"] = "No real OTC market data available"
+            state["message"] = "Waiting for real OTC market data"
+
             return False, state["message"]
 
-        assets = sorted(
-            assets,
-            key=lambda x: (0 if "AUDCHF" in x.upper() else 1, x)
+        assets.sort(
+            key=lambda p: (
+                0 if "AUDCHF" in p.upper() else 1,
+                p
+            )
         )
 
-        for pair in assets:
-            try:
-                candles = store.get_candles(
-                    pair,
-                    PERIOD,
-                    limit=120
-                )
+        ready_pairs = 0
+        best_candle_count = 0
 
-                if not candles or len(candles) < 5:
-                    continue
+        for pair in assets:
+
+            candles = get_candles(pair)
+
+            if len(candles) > best_candle_count:
+                best_candle_count = len(candles)
+
+            if len(candles) < MIN_CANDLES:
+                continue
+
+            ready_pairs += 1
+
+            try:
 
                 result = analyze_pair(pair, candles)
 
@@ -373,22 +643,38 @@ def run_scan():
                     result.get("confidence", 0)
                 )
 
-                if confidence > 1:
-                    confidence /= 100
+                if confidence <= 1:
+                    confidence *= 100
 
-                confidence = max(0, min(1, confidence))
+                agreement = result.get("agreement")
 
-                if confidence < 0.60:
+                if agreement is not None:
+
+                    agreement = float(agreement)
+
+                    if agreement <= 1:
+                        agreement *= 100
+
+                if confidence < MIN_CONFIDENCE:
                     continue
 
                 results.append({
                     "pair": pair,
                     "signal": signal,
-                    "confidence": round(confidence * 100, 1),
+                    "confidence": round(confidence, 1),
+                    "agreement": (
+                        round(agreement, 1)
+                        if agreement is not None else None
+                    )
                 })
 
             except Exception as e:
-                log.warning("Scan error %s: %s", pair, e)
+
+                log.warning(
+                    "Analysis failed for %s: %s",
+                    pair,
+                    e
+                )
 
         results.sort(
             key=lambda x: (
@@ -398,76 +684,141 @@ def run_scan():
         )
 
         with lock:
-            state["latest"] = results
+
+            state["ready"] = ready_pairs
             state["scanned"] = len(assets)
-            state["ready"] = len(results)
+            state["completed_candles"] = min(
+                8,
+                best_candle_count
+            )
+
+            state["latest"] = results
 
             if results:
+
                 best = results[0]
+
                 state["signal"] = best["signal"]
-                state["message"] = (
-                    "Real-feed technical signal generated"
-                )
+
                 state["history"].appendleft(
-                    f'{best["pair"]} {best["signal"]} '
-                    f'{best["confidence"]}%'
+                    "{} {} {}%".format(
+                        best["pair"],
+                        best["signal"],
+                        best["confidence"]
+                    )
                 )
-            else:
-                state["signal"] = "WAIT"
+
                 state["message"] = (
-                    "No signal passed the confidence filter"
+                    "Real-feed analysis completed"
                 )
+
+            else:
+
+                state["signal"] = "WAIT"
+
+                if ready_pairs == 0:
+
+                    state["message"] = (
+                        "Collecting 8 completed M1 candles"
+                    )
+
+                else:
+
+                    state["message"] = (
+                        "No signal passed technical filters"
+                    )
 
         return True, state["message"]
 
     except Exception as e:
-        log.exception("Scan failed")
+
+        log.exception("Analysis error")
+
+        state["signal"] = "WAIT"
         state["message"] = str(e)
+
         return False, str(e)
 
     finally:
+
         with lock:
             state["busy"] = False
 
 
+# ==============================
+# FLASK ROUTES
+# ==============================
+
 @app.route("/")
 def home():
+
     return render_template_string(HTML)
 
 
 @app.route("/health")
 def health():
+
     return jsonify({"status": "ok"})
 
 
 @app.route("/api/state")
 def api_state():
+
+    assets = get_assets()
+
     with lock:
-        state["candles"] = get_candles_count()
-        state["ticks"] = get_ticks_count()
-        state["pair_count"] = len(get_assets())
+
+        state["pair_count"] = len(assets)
+
+        state["candles"] = get_count(
+            "count_candles"
+        )
+
+        state["ticks"] = get_count(
+            "count_ticks"
+        )
 
         return jsonify({
-            **state,
+            "connection": state["connection"],
+            "auto_analysis": state["auto_analysis"],
+            "busy": state["busy"],
+            "sensor_count": state["sensor_count"],
+            "timeframe": state["timeframe"],
+            "pair_count": state["pair_count"],
+            "candles": state["candles"],
+            "ticks": state["ticks"],
+            "ready": state["ready"],
+            "scanned": state["scanned"],
+            "completed_candles": state["completed_candles"],
+            "signal": state["signal"],
+            "latest": state["latest"],
             "history": list(state["history"]),
+            "message": state["message"],
         })
 
 
 @app.route("/api/scan", methods=["POST"])
 def api_scan():
+
     ok, message = run_scan()
+
     return jsonify({
         "ok": ok,
-        "message": message,
+        "message": message
     })
 
 
+# ==============================
+# MARKET FEED
+# ==============================
+
 def feed_worker():
-    global feed
 
     while True:
+
         try:
-            log.info("Starting OTC market feed")
+
+            log.info("Starting market feed")
 
             feed = MultiFeed(
                 assets=None,
@@ -481,13 +832,25 @@ def feed_worker():
             state["connection"] = "CONNECTED"
 
             while True:
+
                 time.sleep(5)
-                state["candles"] = get_candles_count()
-                state["ticks"] = get_ticks_count()
-                state["pair_count"] = len(get_assets())
+
+                state["candles"] = get_count(
+                    "count_candles"
+                )
+
+                state["ticks"] = get_count(
+                    "count_ticks"
+                )
+
+                state["pair_count"] = len(
+                    get_assets()
+                )
 
         except Exception as e:
-            log.exception("Feed error: %s", e)
+
+            log.exception("Market feed error: %s", e)
+
             state["connection"] = "ERROR"
             state["signal"] = "WAIT"
             state["message"] = "Market feed unavailable"
@@ -495,17 +858,34 @@ def feed_worker():
             time.sleep(15)
 
 
+# ==============================
+# BACKGROUND AUTO SCANNER
+# ==============================
+
 def background_scanner():
+
+    log.info("AUTO ANALYSIS STARTED")
+
     while True:
+
         try:
-            run_scan()
+
+            if state["auto_analysis"]:
+                run_scan()
+
         except Exception:
-            log.exception("Background scan error")
+
+            log.exception("Background scan failed")
 
         time.sleep(SCAN_INTERVAL)
 
 
+# ==============================
+# START APPLICATION
+# ==============================
+
 def main():
+
     threading.Thread(
         target=feed_worker,
         daemon=True
@@ -516,7 +896,10 @@ def main():
         daemon=True
     ).start()
 
-    log.info("QUOTEX AI ULTRA STARTED ON PORT %s", PORT)
+    log.info(
+        "QUOTEX AI ULTRA STARTED ON PORT %s",
+        PORT
+    )
 
     app.run(
         host="0.0.0.0",
