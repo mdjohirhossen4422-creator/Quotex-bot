@@ -25,62 +25,79 @@ class CandleStore:
             os.makedirs(folder, exist_ok=True)
 
         self.lock = threading.RLock()
+        self.db_lock = threading.RLock()
         self.current = {}
         self.discard_first = set()
+
         self.init_db()
 
     def connect(self):
-        con = sqlite3.connect(self.path, timeout=30)
+        con = sqlite3.connect(
+            self.path,
+            timeout=30,
+            check_same_thread=False
+        )
         con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA busy_timeout=30000")
         return con
 
     def init_db(self):
-        with self.connect() as con:
-            con.execute("""
-                CREATE TABLE IF NOT EXISTS candles (
-                    pair TEXT NOT NULL,
-                    period INTEGER NOT NULL,
-                    ts INTEGER NOT NULL,
-                    open REAL NOT NULL,
-                    high REAL NOT NULL,
-                    low REAL NOT NULL,
-                    close REAL NOT NULL,
-                    volume REAL DEFAULT 0,
-                    PRIMARY KEY(pair, period, ts)
-                )
-            """)
+        with self.db_lock:
+            with self.connect() as con:
+                con.execute("""
+                    CREATE TABLE IF NOT EXISTS candles (
+                        pair TEXT NOT NULL,
+                        period INTEGER NOT NULL,
+                        ts INTEGER NOT NULL,
+                        open REAL NOT NULL,
+                        high REAL NOT NULL,
+                        low REAL NOT NULL,
+                        close REAL NOT NULL,
+                        volume REAL DEFAULT 0,
+                        PRIMARY KEY(pair, period, ts)
+                    )
+                """)
 
-            con.execute("""
-                CREATE TABLE IF NOT EXISTS feed_stats (
-                    id INTEGER PRIMARY KEY,
-                    ticks INTEGER DEFAULT 0,
-                    updated INTEGER DEFAULT 0
-                )
-            """)
+                con.execute("""
+                    CREATE TABLE IF NOT EXISTS feed_stats (
+                        id INTEGER PRIMARY KEY,
+                        ticks INTEGER DEFAULT 0,
+                        updated INTEGER DEFAULT 0
+                    )
+                """)
 
-            con.execute("""
-                INSERT OR IGNORE INTO feed_stats
-                (id, ticks, updated) VALUES (1, 0, 0)
-            """)
+                con.execute("""
+                    INSERT OR IGNORE INTO feed_stats
+                    (id, ticks, updated)
+                    VALUES (1, 0, 0)
+                """)
 
     def add_candle(self, pair, period, candle):
-        values = (
-            pair,
-            int(period),
-            int(candle["time"]),
-            float(candle["open"]),
-            float(candle["high"]),
-            float(candle["low"]),
-            float(candle["close"]),
-            float(candle.get("volume", 0))
-        )
+        try:
+            values = (
+                str(pair),
+                int(period),
+                int(candle["time"]),
+                float(candle["open"]),
+                float(candle["high"]),
+                float(candle["low"]),
+                float(candle["close"]),
+                float(candle.get("volume", 0))
+            )
 
-        with self.connect() as con:
-            con.execute("""
-                INSERT OR REPLACE INTO candles
-                (pair, period, ts, open, high, low, close, volume)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, values)
+            with self.db_lock:
+                with self.connect() as con:
+                    con.execute("""
+                        INSERT OR REPLACE INTO candles
+                        (pair, period, ts, open, high, low, close, volume)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """, values)
+
+            return True
+
+        except Exception:
+            log.exception("Candle save failed: %s", pair)
+            return False
 
     def add_tick(self, pair, price, timestamp=None, period=60):
         if pair not in TARGET_PAIRS:
@@ -88,20 +105,23 @@ class CandleStore:
 
         try:
             price = float(price)
-            timestamp = float(timestamp or time.time())
+            timestamp = float(
+                timestamp if timestamp is not None else time.time()
+            )
+            period = int(period)
         except (TypeError, ValueError):
             return None
 
-        if price <= 0 or timestamp <= 0:
+        if price <= 0 or timestamp <= 0 or period <= 0:
             return None
 
-        period = int(period)
         candle_ts = int(timestamp // period) * period
         key = (pair, period)
 
         with self.lock:
             current = self.current.get(key)
 
+            # First observed candle may be incomplete.
             if current is None:
                 self.current[key] = {
                     "time": candle_ts,
@@ -111,25 +131,28 @@ class CandleStore:
                     "close": price,
                     "volume": 1
                 }
-                # প্রথম দেখা candle আংশিক হতে পারে।
+
                 self.discard_first.add(key)
                 self._count_tick()
                 return None
 
+            # Ignore old/out-of-order ticks.
             if candle_ts < current["time"]:
                 return None
 
+            # Update current candle.
             if candle_ts == current["time"]:
                 current["high"] = max(current["high"], price)
                 current["low"] = min(current["low"], price)
                 current["close"] = price
                 current["volume"] += 1
+
                 self._count_tick()
                 return None
 
+            # A new minute started: previous candle is closed.
             closed = dict(current)
 
-            # Startup-এর প্রথম partial candle সংরক্ষণ করা হবে না।
             if key in self.discard_first:
                 self.discard_first.discard(key)
                 closed = None
@@ -149,41 +172,62 @@ class CandleStore:
             return closed
 
     def _count_tick(self):
-        with self.connect() as con:
-            con.execute("""
-                UPDATE feed_stats
-                SET ticks=ticks+1, updated=?
-                WHERE id=1
-            """, (int(time.time()),))
+        try:
+            with self.db_lock:
+                with self.connect() as con:
+                    con.execute("""
+                        UPDATE feed_stats
+                        SET ticks = ticks + 1, updated = ?
+                        WHERE id = 1
+                    """, (int(time.time()),))
+        except Exception:
+            log.exception("Tick counter update failed")
 
     def get_candles(
-        self, pair, period=60, limit=300,
+        self,
+        pair,
+        period=60,
+        limit=300,
         completed_only=True
     ):
-        with self.connect() as con:
-            rows = con.execute("""
-                SELECT ts, open, high, low, close, volume
-                FROM candles
-                WHERE pair=? AND period=?
-                ORDER BY ts DESC LIMIT ?
-            """, (pair, int(period), int(limit))).fetchall()
+        try:
+            with self.db_lock:
+                with self.connect() as con:
+                    rows = con.execute("""
+                        SELECT ts, open, high, low, close, volume
+                        FROM candles
+                        WHERE pair = ? AND period = ?
+                        ORDER BY ts DESC
+                        LIMIT ?
+                    """, (
+                        pair,
+                        int(period),
+                        int(limit)
+                    )).fetchall()
 
-        result = [tuple(row) for row in reversed(rows)]
+            result = [
+                tuple(row)
+                for row in reversed(rows)
+            ]
 
-        if not completed_only:
-            current = self.current_candle(pair, period)
+            if not completed_only:
+                current = self.current_candle(pair, period)
 
-            if current:
-                result.append((
-                    current["time"],
-                    current["open"],
-                    current["high"],
-                    current["low"],
-                    current["close"],
-                    current["volume"]
-                ))
+                if current:
+                    result.append((
+                        current["time"],
+                        current["open"],
+                        current["high"],
+                        current["low"],
+                        current["close"],
+                        current["volume"]
+                    ))
 
-        return result
+            return result
+
+        except Exception:
+            log.exception("Candle read failed: %s", pair)
+            return []
 
     def current_candle(self, pair, period=60):
         with self.lock:
@@ -191,18 +235,32 @@ class CandleStore:
             return dict(item) if item else None
 
     def count(self):
-        with self.connect() as con:
-            return con.execute(
-                "SELECT COUNT(*) FROM candles"
-            ).fetchone()[0]
+        try:
+            with self.db_lock:
+                with self.connect() as con:
+                    row = con.execute(
+                        "SELECT COUNT(*) FROM candles"
+                    ).fetchone()
+
+            return int(row[0] if row else 0)
+
+        except Exception:
+            log.exception("Candle count failed")
+            return 0
 
     def total_ticks(self):
-        with self.connect() as con:
-            row = con.execute(
-                "SELECT ticks FROM feed_stats WHERE id=1"
-            ).fetchone()
+        try:
+            with self.db_lock:
+                with self.connect() as con:
+                    row = con.execute(
+                        "SELECT ticks FROM feed_stats WHERE id = 1"
+                    ).fetchone()
 
-        return int(row[0] if row else 0)
+            return int(row[0] if row else 0)
+
+        except Exception:
+            log.exception("Tick count failed")
+            return 0
 
     def assets(self):
         return list(TARGET_PAIRS)
@@ -245,7 +303,10 @@ class MultiFeed:
 
         try:
             closed = self.store.add_tick(
-                pair, price, timestamp, PERIOD
+                pair,
+                price,
+                timestamp,
+                PERIOD
             )
 
             with self.lock:
@@ -253,7 +314,9 @@ class MultiFeed:
                 self.last_tick[pair] = int(time.time())
 
             if closed:
-                self.closed_candles += 1
+                with self.lock:
+                    self.closed_candles += 1
+
                 self.last_event = (
                     "Closed M1 candle: %s at %s"
                     % (pair, closed["time"])
@@ -288,19 +351,33 @@ class MultiFeed:
             return
 
         self.running = True
-        self.client.connect()
 
-        log.info("MarketQX feed worker started")
+        try:
+            self.client.connect()
+            log.info("MarketQX feed worker started")
+        except Exception as exc:
+            self.last_error = str(exc)
+            self.running = False
+            log.exception("MarketQX connection failed")
+            raise
 
     def status(self):
-        client_status = self.client.status()
+        try:
+            client_status = self.client.status() or {}
+        except Exception as exc:
+            client_status = {"last_error": str(exc)}
+
+        with self.lock:
+            received = self.ticks_received
+            closed = self.closed_candles
+            last_tick = dict(self.last_tick)
 
         return {
             "connected": self.connected,
             "transport_connected": self.connected,
-            "ticks_received": self.ticks_received,
-            "closed_candles": self.closed_candles,
-            "last_tick": dict(self.last_tick),
+            "ticks_received": received,
+            "closed_candles": closed,
+            "last_tick": last_tick,
             "last_event": self.last_event,
             "last_error": (
                 self.last_error
@@ -312,5 +389,10 @@ class MultiFeed:
 
     def stop(self):
         self.running = False
-        self.client.close()
+
+        try:
+            self.client.close()
+        except Exception:
+            log.exception("MarketQX close failed")
+
         log.info("MarketQX feed stopped")
