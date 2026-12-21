@@ -81,24 +81,17 @@ class CandleStore:
     def add_candle(self, pair, period, candle):
         try:
             pair = str(pair).upper()
-
             values = (
-                pair,
-                int(period),
-                int(candle["time"]),
-                float(candle["open"]),
-                float(candle["high"]),
-                float(candle["low"]),
-                float(candle["close"]),
-                float(candle.get("volume", 0))
+                pair, int(period), int(candle["time"]),
+                float(candle["open"]), float(candle["high"]),
+                float(candle["low"]), float(candle["close"]),
+                float(candle.get("volume", 0) or 0)
             )
 
             _, _, _, op, hi, lo, cl, _ = values
-
             if min(op, hi, lo, cl) <= 0:
                 return False
-
-            if hi < max(op, cl) or lo > min(op, cl):
+            if hi < max(op, cl) or lo > min(op, cl) or hi < lo:
                 return False
 
             with self.db_lock, self.connect() as con:
@@ -110,7 +103,6 @@ class CandleStore:
 
             self.set_assets([pair])
             return True
-
         except Exception:
             log.exception("Candle save failed")
             return False
@@ -119,20 +111,15 @@ class CandleStore:
         try:
             pair = str(pair).upper()
             price = float(price)
-
-            stamp = float(
-                timestamp if timestamp is not None else time.time()
-            )
+            stamp = float(timestamp or time.time())
 
             if stamp > 100000000000:
                 stamp /= 1000
-
             if price <= 0 or stamp <= 0:
                 return None
 
             period = int(period)
             bucket = int(stamp // period) * period
-
         except (TypeError, ValueError):
             return None
 
@@ -144,12 +131,9 @@ class CandleStore:
 
             if current is None:
                 self.current[key] = {
-                    "time": bucket,
-                    "open": price,
-                    "high": price,
-                    "low": price,
-                    "close": price,
-                    "volume": 1
+                    "time": bucket, "open": price,
+                    "high": price, "low": price,
+                    "close": price, "volume": 1
                 }
                 self._count_tick()
                 return None
@@ -169,14 +153,10 @@ class CandleStore:
             self.add_candle(pair, period, closed)
 
             self.current[key] = {
-                "time": bucket,
-                "open": price,
-                "high": price,
-                "low": price,
-                "close": price,
-                "volume": 1
+                "time": bucket, "open": price,
+                "high": price, "low": price,
+                "close": price, "volume": 1
             }
-
             self._count_tick()
             return closed
 
@@ -185,30 +165,23 @@ class CandleStore:
             with self.db_lock, self.connect() as con:
                 con.execute("""
                     UPDATE feed_stats
-                    SET ticks = ticks + 1, updated = ?
-                    WHERE id = 1
+                    SET ticks=ticks+1, updated=?
+                    WHERE id=1
                 """, (int(time.time()),))
         except Exception:
-            log.exception("Tick counter update failed")
+            log.exception("Tick counter failed")
 
-    def get_candles(
-        self,
-        pair,
-        period=60,
-        limit=300,
-        completed_only=True
-    ):
+    def get_candles(self, pair, period=60, limit=300,
+                    completed_only=True):
         try:
             with self.db_lock, self.connect() as con:
                 rows = con.execute("""
                     SELECT ts, open, high, low, close, volume
                     FROM candles
-                    WHERE pair = ? AND period = ?
-                    ORDER BY ts DESC
-                    LIMIT ?
+                    WHERE pair=? AND period=?
+                    ORDER BY ts DESC LIMIT ?
                 """, (
-                    str(pair).upper(),
-                    int(period),
+                    str(pair).upper(), int(period),
                     max(1, int(limit))
                 )).fetchall()
 
@@ -218,15 +191,12 @@ class CandleStore:
                 current = self.current_candle(pair, period)
                 if current:
                     rows.append(tuple(
-                        current[k]
-                        for k in (
+                        current[k] for k in (
                             "time", "open", "high",
                             "low", "close", "volume"
                         )
                     ))
-
             return rows
-
         except Exception:
             log.exception("Candle read failed")
             return []
@@ -234,8 +204,7 @@ class CandleStore:
     def current_candle(self, pair, period=60):
         with self.lock:
             item = self.current.get((
-                str(pair).upper(),
-                int(period)
+                str(pair).upper(), int(period)
             ))
             return dict(item) if item else None
 
@@ -259,18 +228,10 @@ class CandleStore:
 
 
 class MultiFeed:
-    """
-    Polls the configured provider.
-    It does not create artificial prices or candles.
-    """
+    """Collects public Forex/CFD quotes. It does not create fake prices."""
 
-    def __init__(
-        self,
-        assets=None,
-        periods=None,
-        wait_instruments=45,
-        verbose=True
-    ):
+    def __init__(self, assets=None, periods=None,
+                 wait_instruments=45, verbose=True):
         self.assets = list(assets or [])
         self.periods = list(periods or [60])
         self.client = MarketQX()
@@ -282,106 +243,127 @@ class MultiFeed:
         self.closed_candles = 0
         self.last_tick = {}
         self.symbols = []
-        self.thread = None
         self.stop_event = threading.Event()
+        self.thread = None
+        self.verbose = verbose
 
-    def start(self, store=None):
-        if store is not None:
-            self.store = store
-
-        if self.store is None:
-            raise ValueError(
-                "MultiFeed.start(store) requires CandleStore"
-            )
-
+    def start(self, store):
+        self.store = store
         if self.running:
-            return
+            return True
 
         self.running = True
         self.stop_event.clear()
-
         self.thread = threading.Thread(
-            target=self._worker,
-            daemon=True,
-            name="market-polling"
+            target=self._loop,
+            name="BiquoteMarketFeed",
+            daemon=True
         )
         self.thread.start()
+        return True
 
-    def _worker(self):
+    def _timestamp(self, value):
+        if value is None:
+            return time.time()
+        if isinstance(value, (int, float)):
+            stamp = float(value)
+            return stamp / 1000 if stamp > 100000000000 else stamp
+        from datetime import datetime
+        return datetime.fromisoformat(
+            str(value).replace("Z", "+00:00")
+        ).timestamp()
+
+    def _bootstrap(self, symbols):
+        for symbol in symbols:
+            bars = self.client.get_candles(symbol, limit=120)
+            for candle in bars:
+                if self.store.add_candle(symbol, 60, candle):
+                    self.closed_candles += 1
+
+    def _loop(self):
+        bootstrapped = set()
+
         while self.running and not self.stop_event.is_set():
             try:
                 pairs = self.client.get_pairs()
 
                 if pairs:
-                    self.connected = True
-                    self.last_error = None
-
-                    symbols = []
-
-                    for item in pairs:
-                        symbol = item.get("symbol")
-                        if symbol:
-                            symbols.append(str(symbol).upper())
+                    symbols = [
+                        p["symbol"] for p in pairs
+                        if p.get("symbol")
+                    ]
+                    if self.assets:
+                        wanted = {x.upper() for x in self.assets}
+                        symbols = [s for s in symbols if s in wanted]
 
                     self.symbols = sorted(set(symbols))
                     self.store.set_assets(self.symbols)
 
+                    new_symbols = [
+                        s for s in self.symbols
+                        if s not in bootstrapped
+                    ]
+                    if new_symbols:
+                        self._bootstrap(new_symbols)
+                        bootstrapped.update(new_symbols)
+
+                    latest = self.client.get_latest_many(
+                        self.symbols[:100]
+                    )
+
+                    accepted = 0
                     for symbol in self.symbols:
-                        candles = self.client.get_candles(
-                            symbol,
-                            limit=120
+                        tick = latest.get(symbol)
+                        if not isinstance(tick, dict):
+                            continue
+
+                        # Never treat stale or closed-market prices as live.
+                        if tick.get("marketState") == "closed":
+                            continue
+                        if tick.get("stale") is True:
+                            continue
+
+                        age = tick.get("quoteAgeSeconds")
+                        if age is not None and float(age) > 120:
+                            continue
+
+                        price = tick.get("mid")
+                        if price is None:
+                            continue
+
+                        stamp = self._timestamp(
+                            tick.get("timestamp")
                         )
+                        if time.time() - stamp > 300:
+                            continue
 
-                        for candle in candles:
-                            if self.store.add_candle(
-                                symbol, PERIOD, candle
-                            ):
-                                self.closed_candles += 1
+                        before = self.store.total_ticks()
+                        self.store.add_tick(
+                            symbol, price, stamp, 60
+                        )
+                        if self.store.total_ticks() > before:
+                            self.ticks_received += 1
+                            self.last_tick[symbol] = int(time.time())
+                            accepted += 1
 
-                        latest = self.client.get_latest(symbol)
-
-                        if isinstance(latest, dict):
-                            price = (
-                                latest.get("mid")
-                                or latest.get("price")
-                                or latest.get("close")
-                                or latest.get("bid")
-                            )
-
-                            stamp = (
-                                latest.get("timestamp")
-                                or latest.get("time")
-                                or time.time()
-                            )
-
-                            if price is not None:
-                                before = self.store.count_ticks()
-
-                                self.store.add_tick(
-                                    symbol,
-                                    price,
-                                    stamp,
-                                    PERIOD
-                                )
-
-                                after = self.store.count_ticks()
-
-                                if after > before:
-                                    self.ticks_received += 1
-                                    self.last_tick[symbol] = int(
-                                        time.time()
-                                    )
-
+                    if accepted:
+                        self.connected = True
+                        self.last_error = None
+                    else:
+                        self.connected = False
+                        self.last_error = (
+                            "No fresh live quotes. Market may be closed."
+                        )
                 else:
                     self.connected = False
                     self.last_error = (
-                        "Provider returned no active pairs"
+                        "Provider returned no active symbols"
                     )
 
             except Exception as exc:
                 self.connected = False
-                self.last_error = str(exc)[:250]
-                log.exception("Market polling failed")
+                self.last_error = str(exc)[:240]
+                log.exception("Market feed error")
 
             self.stop_event.wait(5)
 
@@ -392,7 +374,8 @@ class MultiFeed:
             "closed_candles": self.closed_candles,
             "last_tick": dict(self.last_tick),
             "last_error": self.last_error,
-            "provider": "Biquote API (unverified)",
+            "provider": "Biquote public Forex/CFD feed",
+            "market_type": "NOT QUOTEX OTC",
             "symbols": list(self.symbols)
         }
 
