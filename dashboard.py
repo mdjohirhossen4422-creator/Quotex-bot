@@ -23,10 +23,7 @@ app = Flask(__name__)
 PORT = int(os.getenv("PORT", "10000"))
 
 store = CandleStore()
-feed = MultiFeed(
-    assets=TARGET_PAIRS,
-    periods=[60]
-)
+feed = MultiFeed(assets=TARGET_PAIRS, periods=[60])
 
 lock = threading.RLock()
 scan_lock = threading.Lock()
@@ -38,12 +35,11 @@ state = {
     "connection": "CONNECTING",
     "engine": "30 SCANNER + 70 CONFIRMATION",
     "timeframe": "M1",
-    "auto_candle": True,
     "sensor_count": 100,
     "scanner_count": 30,
     "confirmation_count": 70,
     "last_scan": None,
-    "message": "STARTING PUBLIC FEED",
+    "message": "STARTING LIVE FEED",
     "pairs": {},
     "history": deque(maxlen=60)
 }
@@ -53,23 +49,21 @@ for pair in TARGET_PAIRS:
         "signal": "WAIT",
         "confidence": 0,
         "candles": 0,
-        "scanner_votes": 0,
-        "confirmation_votes": 0,
         "scanner_up": 0,
         "scanner_down": 0,
         "confirmation_up": 0,
         "confirmation_down": 0,
         "rsi": 50,
-        "reasons": ["Waiting for live M1 candles"]
+        "reasons": ["Waiting for live ticks"]
     }
 
 
 def request_auto_scan(pair, candle):
-    """Called only after a real candle closes."""
     with lock:
         state["message"] = (
-            "%s candle closed; preparing next candle scan" % pair
+            "%s M1 candle closed; scanning next candle" % pair
         )
+
     scan_event.set()
 
 
@@ -83,7 +77,7 @@ def perform_scan():
     try:
         with lock:
             state["busy"] = True
-            state["message"] = "ANALYZING COMPLETED M1 CANDLES"
+            state["message"] = "ANALYZING M1 CANDLES"
 
         results = {}
 
@@ -108,14 +102,16 @@ def perform_scan():
 
             state["message"] = "SCAN COMPLETE"
 
-    except Exception as error:
+    except Exception as exc:
         with lock:
-            state["message"] = "SCAN ERROR: " + str(error)
-        log.exception("Scan failed")
+            state["message"] = "SCAN ERROR: " + str(exc)
+
+        log.exception("Scan worker error")
 
     finally:
         with lock:
             state["busy"] = False
+
         scan_lock.release()
 
 
@@ -128,10 +124,24 @@ def scan_worker():
 
 def connection_worker():
     while True:
+        status = feed.status()
+        error = str(status.get("last_error") or "")
+
+        if feed.connected:
+            connection = "CONNECTED"
+        elif "403" in error or "Forbidden" in error:
+            connection = "BLOCKED"
+        else:
+            connection = "CONNECTING"
+
         with lock:
-            state["connection"] = (
-                "CONNECTED" if feed.connected else "CONNECTING"
-            )
+            state["connection"] = connection
+
+            if connection == "BLOCKED":
+                state["message"] = (
+                    "FEED BLOCKED BY PROVIDER; NO LIVE SIGNAL"
+                )
+
         time.sleep(3)
 
 
@@ -158,12 +168,11 @@ def api_state():
             for pair, data in state["pairs"].items()
         }
 
-    result["connection"] = (
-        "CONNECTED" if feed.connected else "CONNECTING"
-    )
-
+    status = feed.status()
+    result["connection"] = state["connection"]
     result["database_candles"] = store.count()
     result["ticks"] = store.total_ticks()
+    result["feed_diagnostics"] = status
 
     candle_status = {}
     chart_data = {}
@@ -174,8 +183,8 @@ def api_state():
 
         candle_status[pair] = {
             "completed": len(completed),
-            "current": current,
-            "count": len(completed)
+            "count": len(completed),
+            "current": current
         }
 
         chart_data[pair] = store.get_candles(
@@ -184,7 +193,6 @@ def api_state():
 
     result["candle_status"] = candle_status
     result["chart_data"] = chart_data
-    result["feed_diagnostics"] = feed.status()
 
     return jsonify(result)
 
@@ -235,10 +243,7 @@ body {
     padding: 16px;
 }
 
-h1 {
-    font-size: 22px;
-    margin: 0 0 8px;
-}
+h1 { font-size: 22px; margin: 0 0 8px; }
 
 .muted, .small {
     color: #a9bbd3;
@@ -262,14 +267,10 @@ h1 {
     margin-top: 14px;
 }
 
-.pair {
-    color: #a9bbd3;
-    font-size: 15px;
-    font-weight: bold;
-}
+.pair { color: #a9bbd3; font-weight: bold; }
 
 .signal {
-    font-size: 44px;
+    font-size: 46px;
     font-weight: 900;
     margin: 13px 0;
 }
@@ -288,12 +289,9 @@ button {
     font-weight: bold;
     font-size: 17px;
     margin-top: 14px;
-    cursor: pointer;
 }
 
-button:disabled {
-    opacity: .6;
-}
+button:disabled { opacity: .6; }
 
 hr {
     border: 0;
@@ -303,7 +301,6 @@ hr {
 
 @media(max-width:520px) {
     .grid { grid-template-columns: 1fr; }
-    .signal { font-size: 48px; }
 }
 </style>
 </head>
@@ -313,10 +310,7 @@ hr {
 
 <div class="top">
     <h1>QX QUANT 100 AI ULTRA</h1>
-
-    <div class="muted">
-        NEXT CANDLE ANALYSIS • M1 OTC
-    </div>
+    <div class="muted">NEXT CANDLE ANALYSIS • M1 OTC</div>
 
     <span class="pill" id="conn">CONNECTING</span>
     <span class="pill">8 COMPLETED CANDLES</span>
@@ -326,15 +320,13 @@ hr {
         ⭐ START / GENERATE
     </button>
 
-    <div class="small" id="msg">
-        Starting public feed...
-    </div>
+    <div class="small" id="msg">Starting feed...</div>
 </div>
 
 <div class="grid" id="pairs"></div>
 
 <div class="card" style="margin-top:12px">
-    <b>FEED DIAGNOSTICS</b>
+    <b>LIVE FEED DIAGNOSTICS</b>
     <div class="small" id="diag">Loading...</div>
 </div>
 
@@ -344,16 +336,15 @@ hr {
 </div>
 
 <div class="small" style="padding:14px">
-    Signals are technical estimates, not guarantees.
-    Public feed availability and price matching are not guaranteed.
-    No automatic trading is performed.
+    Technical estimates only. Vote agreement is not win probability.
+    No automatic trading. Public feed may not match Quotex prices.
 </div>
 
 </div>
 
 <script>
-function safe(value) {
-    return String(value ?? "").replace(/[&<>"']/g, c => ({
+function esc(v) {
+    return String(v ?? "").replace(/[&<>"']/g, c => ({
         "&":"&amp;", "<":"&lt;", ">":"&gt;",
         '"':"&quot;", "'":"&#39;"
     })[c]);
@@ -361,14 +352,18 @@ function safe(value) {
 
 async function refresh() {
     try {
-        const response = await fetch("/api/state", {cache:"no-store"});
+        const response = await fetch("/api/state", {
+            cache: "no-store"
+        });
+
         const s = await response.json();
 
-        document.getElementById("conn").textContent = s.connection;
+        document.getElementById("conn").textContent =
+            s.connection;
 
         document.getElementById("msg").textContent =
-            s.message + " • Database candles: " + s.database_candles +
-            " • Ticks: " + s.ticks;
+            s.message + " | Candles: " + s.database_candles +
+            " | Ticks: " + s.ticks;
 
         const root = document.getElementById("pairs");
         root.innerHTML = "";
@@ -377,28 +372,29 @@ async function refresh() {
             const d = s.pairs[pair];
             const cs = (s.candle_status || {})[pair] || {};
             const current = cs.current;
+
             const el = document.createElement("div");
             el.className = "card";
 
-            const reasons = (d.reasons || [])
-                .map(x => safe(x))
-                .join("<br>");
-
             el.innerHTML = `
-                <div class="pair">${safe(pair)}</div>
-                <div class="signal ${safe(d.signal)}">${safe(d.signal)}</div>
+                <div class="pair">${esc(pair)}</div>
+                <div class="signal ${esc(d.signal)}">
+                    ${esc(d.signal)}
+                </div>
                 <div class="small">
-                    Vote agreement: ${safe(d.confidence)}%<br>
-                    Completed candles: ${safe(d.candles)} / 8<br>
+                    Vote agreement: ${esc(d.confidence)}%<br>
+                    Completed candles: ${esc(d.candles)} / 8<br>
                     Current candle: ${current ? "LIVE" : "Waiting"}<br>
                     Scanner UP/DOWN:
-                    ${safe(d.scanner_up || 0)}/${safe(d.scanner_down || 0)}<br>
+                    ${esc(d.scanner_up)}/${esc(d.scanner_down)}<br>
                     Confirmation UP/DOWN:
-                    ${safe(d.confirmation_up || 0)}/${safe(d.confirmation_down || 0)}<br>
-                    RSI: ${safe(d.rsi ?? 50)}
+                    ${esc(d.confirmation_up)}/${esc(d.confirmation_down)}<br>
+                    RSI: ${esc(d.rsi)}
                 </div>
                 <hr>
-                <div class="small">${reasons}</div>
+                <div class="small">
+                    ${(d.reasons || []).map(esc).join("<br>")}
+                </div>
             `;
 
             root.appendChild(el);
@@ -406,22 +402,25 @@ async function refresh() {
 
         const f = s.feed_diagnostics || {};
         document.getElementById("diag").textContent =
-            "Provider: " + (f.provider || "—") +
+            "Provider: " + (f.provider || "Unknown") +
             " | Connected: " + (f.connected ? "YES" : "NO") +
-            " | Received ticks: " + (f.ticks_received || 0) +
+            " | Ticks: " + (f.ticks_received || 0) +
             " | Closed candles: " + (f.closed_candles || 0) +
             " | Error: " + (f.last_error || "None");
 
         const history = s.history || [];
+
         document.getElementById("history").innerHTML =
             history.slice(0, 10).map(item => {
                 const parts = Object.keys(item.results || {}).map(pair => {
                     const r = item.results[pair];
-                    return safe(pair) + ": " + safe(r.signal) +
-                        " (" + safe(r.confidence) + "%)";
+
+                    return esc(pair) + ": " + esc(r.signal) +
+                        " (" + esc(r.confidence) + "%)";
                 });
-                return "<div>" + safe(item.time) + " — " +
-                    parts.join(" | ") + "</div>";
+
+                return "<div>" + esc(item.time) +
+                    " — " + parts.join(" | ") + "</div>";
             }).join("") || "No scans yet.";
 
     } catch (error) {
@@ -433,23 +432,33 @@ async function refresh() {
 async function scanNow() {
     const button = document.getElementById("start");
     button.disabled = true;
-    document.getElementById("msg").textContent = "Scan requested...";
 
     try {
-        const response = await fetch("/api/scan", {method:"POST"});
+        const response = await fetch("/api/scan", {
+            method: "POST"
+        });
+
         const data = await response.json();
-        document.getElementById("msg").textContent = data.message;
+
+        document.getElementById("msg").textContent =
+            data.message || "Scan requested";
+
     } catch (error) {
-        document.getElementById("msg").textContent = "Scan request failed";
+        document.getElementById("msg").textContent =
+            "Scan request failed";
     }
 
-    setTimeout(() => { button.disabled = false; }, 1500);
+    setTimeout(() => {
+        button.disabled = false;
+    }, 1500);
+
     refresh();
 }
 
 refresh();
 setInterval(refresh, 3000);
 </script>
+
 </body>
 </html>
 """
@@ -465,6 +474,7 @@ def start_services():
     with _services_lock:
         if _services_started:
             return
+
         _services_started = True
 
     feed.start(store)
@@ -481,6 +491,7 @@ def start_services():
         name="connection-worker"
     ).start()
 
+    log.info("QX QUANT 100 AI ULTRA started")
     scan_event.set()
 
 
