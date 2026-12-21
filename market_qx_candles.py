@@ -1,18 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""
-QX QUANT - MarketQX WebSocket Client
-Live tick feed only. No automatic trading.
-"""
-
 import os
 import json
 import time
 import ssl
 import logging
 import threading
-
 import websocket
 
 log = logging.getLogger("MarketQX")
@@ -21,42 +15,19 @@ HOST = os.getenv("QX_WS_HOST", "ws2.market-qx.info")
 ORIGIN = os.getenv("QX_WS_ORIGIN", "https://market-qx.info")
 
 
-# --------------------------------------------------
-# TIMESTAMP FUNCTION
-# --------------------------------------------------
-
 def timestamp(value=None):
-    """Convert timestamp to Unix seconds."""
-
     if value is None:
         return int(time.time())
+    value = float(value)
+    if value > 100000000000:
+        value /= 1000
+    return int(value)
 
-    try:
-        value = float(value)
-
-        if value > 100000000000:
-            value /= 1000
-
-        return int(value)
-
-    except (TypeError, ValueError):
-        return int(time.time())
-
-
-# --------------------------------------------------
-# MARKET QX CLIENT
-# --------------------------------------------------
 
 class MarketQX:
 
-    def __init__(
-        self,
-        ssid="",
-        host=HOST,
-        origin=ORIGIN,
-        verbose=False,
-        proxy=""
-    ):
+    def __init__(self, ssid="", host=HOST, origin=ORIGIN,
+                 verbose=False, proxy=""):
 
         self.ssid = ssid
         self.host = host
@@ -65,7 +36,7 @@ class MarketQX:
         self.proxy = proxy or os.getenv("QX_PROXY", "")
 
         self.url = (
-            f"wss://{self.host}/socket.io/"
+            f"wss://{host}/socket.io/"
             "?EIO=3&transport=websocket"
         )
 
@@ -85,12 +56,49 @@ class MarketQX:
         self.stop_event = threading.Event()
         self.instruments_ready = threading.Event()
 
+        self.pending_event = None
         self.receiver_thread = None
         self.heartbeat_thread = None
 
-    # --------------------------------------------------
-    # CONNECTION
-    # --------------------------------------------------
+    # ---------------- PROXY ----------------
+
+    def _proxy_options(self):
+
+        if not self.proxy:
+            return {}
+
+        address = self.proxy.strip()
+        scheme = "http"
+
+        if "://" in address:
+            scheme, address = address.split("://", 1)
+
+        auth = None
+
+        if "@" in address:
+            credentials, address = address.rsplit("@", 1)
+            if ":" in credentials:
+                auth = tuple(credentials.split(":", 1))
+
+        if ":" not in address:
+            raise ValueError("Invalid QX_PROXY")
+
+        host, port = address.rsplit(":", 1)
+
+        options = {
+            "http_proxy_host": host,
+            "http_proxy_port": int(port)
+        }
+
+        if scheme.startswith("socks"):
+            options["proxy_type"] = scheme
+
+        if auth:
+            options["http_proxy_auth"] = auth
+
+        return options
+
+    # ---------------- CONNECT ----------------
 
     def connect(self, wait_instruments=30):
 
@@ -101,6 +109,7 @@ class MarketQX:
 
         self.stop_event.clear()
         self.instruments_ready.clear()
+        self.pending_event = None
         self.last_error = None
 
         try:
@@ -119,23 +128,31 @@ class MarketQX:
                 },
                 sslopt={
                     "cert_reqs": ssl.CERT_REQUIRED
-                }
+                },
+                **self._proxy_options()
             )
 
-            self.ws.settimeout(3)
+            self.ws.settimeout(5)
 
+            # Engine.IO handshake
             first = self.ws.recv()
 
             if not str(first).startswith("0"):
                 raise RuntimeError(
-                    "Invalid Engine.IO handshake: "
-                    + str(first)[:150]
+                    "Engine.IO handshake failed: " + str(first)[:150]
                 )
 
-            self.ws.send("40")
+            # Socket.IO acknowledgement
+            second = self.ws.recv()
 
-            self.running = True
+            if not str(second).startswith("40"):
+                raise RuntimeError(
+                    "Socket.IO acknowledgement failed: "
+                    + str(second)[:150]
+                )
+
             self.connected = True
+            self.running = True
 
             self.receiver_thread = threading.Thread(
                 target=self._receive_loop,
@@ -150,12 +167,21 @@ class MarketQX:
             self.receiver_thread.start()
             self.heartbeat_thread.start()
 
-            self.instruments_ready.wait(
-                max(1, float(wait_instruments))
-            )
+            # Wait for the server's binary instrument list.
+            if wait_instruments:
+                self.instruments_ready.wait(
+                    float(wait_instruments)
+                )
+
+            if not self.instruments:
+                self.last_error = (
+                    self.last_error
+                    or "Connected, but instrument list not received"
+                )
+                log.warning(self.last_error)
 
             log.info(
-                "MarketQX connected; instruments=%s",
+                "MarketQX connected. Instruments: %s",
                 len(self.instruments)
             )
 
@@ -178,9 +204,7 @@ class MarketQX:
             self.ws = None
             return False
 
-    # --------------------------------------------------
-    # SEND
-    # --------------------------------------------------
+    # ---------------- SEND ----------------
 
     def send(self, message):
 
@@ -192,14 +216,11 @@ class MarketQX:
             return True
 
         except Exception as exc:
-
             self.last_error = str(exc)[:250]
             self.connected = False
             return False
 
-    # --------------------------------------------------
-    # HEARTBEAT
-    # --------------------------------------------------
+    # ---------------- HEARTBEAT ----------------
 
     def _heartbeat_loop(self):
 
@@ -210,18 +231,14 @@ class MarketQX:
 
             self.stop_event.wait(5)
 
-    # --------------------------------------------------
-    # RECEIVE
-    # --------------------------------------------------
+    # ---------------- RECEIVE ----------------
 
     def _receive_loop(self):
 
         while not self.stop_event.is_set():
 
             try:
-
                 message = self.ws.recv()
-
                 if message is not None:
                     self._dispatch(message)
 
@@ -231,7 +248,6 @@ class MarketQX:
             except Exception as exc:
 
                 if not self.stop_event.is_set():
-
                     self.last_error = str(exc)[:250]
                     self.connected = False
 
@@ -239,20 +255,19 @@ class MarketQX:
 
         self.running = False
 
-    # --------------------------------------------------
-    # MESSAGE DISPATCH
-    # --------------------------------------------------
+    # ---------------- DISPATCH ----------------
 
     def _dispatch(self, message):
 
+        if self.verbose:
+            log.info("RAW: %s", str(message)[:250])
+
+        # Binary attachment follows a 45- event.
         if isinstance(message, bytes):
             self._handle_binary(message)
             return
 
         text = str(message).strip()
-
-        if self.verbose:
-            log.info("WS: %s", text[:250])
 
         if text == "2":
             self.send("3")
@@ -266,29 +281,37 @@ class MarketQX:
             self.connected = True
             return
 
-        if text.startswith(("42", "45")):
+        if not text.startswith(("42", "45")):
+            return
 
-            start = text.find("[")
+        start = text.find("[")
+        if start < 0:
+            return
 
-            if start < 0:
-                return
+        try:
+            packet = json.loads(text[start:])
+        except Exception:
+            log.warning("Could not decode Socket.IO event")
+            return
 
-            try:
-                packet = json.loads(text[start:])
-            except Exception:
-                return
+        if not isinstance(packet, list) or not packet:
+            return
 
-            if not isinstance(packet, list) or not packet:
-                return
+        event = packet[0]
+        payload = packet[1] if len(packet) > 1 else None
 
-            event = packet[0]
-            payload = packet[1] if len(packet) > 1 else None
+        # Save event name until binary attachment arrives.
+        if (
+            isinstance(payload, dict)
+            and payload.get("_placeholder")
+        ):
+            self.pending_event = event
+            return
 
-            self._store(event, payload)
+        self.pending_event = None
+        self._store(event, payload)
 
-    # --------------------------------------------------
-    # BINARY MESSAGE
-    # --------------------------------------------------
+    # ---------------- BINARY ----------------
 
     def _handle_binary(self, message):
 
@@ -299,22 +322,19 @@ class MarketQX:
             if body[:1] == b"\x04":
                 body = body[1:]
 
-            payload = json.loads(
+            data = json.loads(
                 body.decode("utf-8", errors="ignore")
             )
 
-            self._store(None, payload)
+            event = self.pending_event
+            self.pending_event = None
+
+            self._store(event, data)
 
         except Exception:
+            log.exception("Binary data decode failed")
 
-            log.debug(
-                "Binary decode failed",
-                exc_info=True
-            )
-
-    # --------------------------------------------------
-    # STORE DATA
-    # --------------------------------------------------
+    # ---------------- STORE ----------------
 
     def _store(self, event, payload):
 
@@ -323,7 +343,7 @@ class MarketQX:
             if not isinstance(payload, list):
                 return
 
-            added = 0
+            count = 0
 
             with self.lock:
 
@@ -355,22 +375,39 @@ class MarketQX:
                         )
                     }
 
-                    added += 1
+                    count += 1
 
-            if added:
+            if count:
                 self.instruments_ready.set()
 
-                log.info(
-                    "Received %s instruments",
-                    added
+            log.info(
+                "Instrument list received: %s",
+                count
+            )
+            return
+
+        if event in (
+            "history/list/v2",
+            "history/load",
+            "chart_notification/get"
+        ):
+
+            if isinstance(payload, dict):
+
+                asset = payload.get("asset")
+                candles = (
+                    payload.get("candles")
+                    or payload.get("history")
+                    or payload.get("data")
                 )
+
+                if asset and isinstance(candles, list):
+                    self.history[str(asset)] = candles
 
             return
 
+        # Live tick data
         if isinstance(payload, list):
-
-            # Live tick packet:
-            # [[symbol, timestamp, price, direction], ...]
 
             for row in payload:
 
@@ -390,45 +427,34 @@ class MarketQX:
                         continue
 
                     with self.lock:
-
                         self.last_price[symbol] = price
                         self.last_tick_time[symbol] = stamp
 
                     if self.tick_callback:
+                        self.tick_callback(
+                            symbol,
+                            stamp,
+                            price
+                        )
 
-                        try:
-                            self.tick_callback(
-                                symbol,
-                                stamp,
-                                price
-                            )
-                        except Exception:
-                            log.exception(
-                                "Tick callback failed"
-                            )
-
-                except (TypeError, ValueError):
+                except (ValueError, TypeError):
                     continue
 
-    # --------------------------------------------------
-    # CALLBACK
-    # --------------------------------------------------
+                except Exception:
+                    log.exception("Tick callback error")
+
+    # ---------------- CALLBACK ----------------
 
     def on_tick(self, callback):
         self.tick_callback = callback
 
-    # --------------------------------------------------
-    # SYMBOLS
-    # --------------------------------------------------
+    # ---------------- SYMBOLS ----------------
 
     def symbols(self):
-
         with self.lock:
             return list(self.instruments.keys())
 
-    # --------------------------------------------------
-    # FOLLOW SYMBOL
-    # --------------------------------------------------
+    # ---------------- FOLLOW ----------------
 
     def follow(self, symbol, period=60):
 
@@ -438,12 +464,7 @@ class MarketQX:
             return False
 
         if symbol not in self.instruments:
-
-            log.warning(
-                "Instrument not found: %s",
-                symbol
-            )
-
+            self.last_error = "Instrument not found: " + symbol
             return False
 
         first = self.send(
@@ -465,18 +486,14 @@ class MarketQX:
 
         return bool(first and second)
 
-    # --------------------------------------------------
-    # HISTORY
-    # --------------------------------------------------
+    # ---------------- HISTORY ----------------
 
     def load_history(self, asset, period=60, offset=0):
 
         if not self.ssid:
-
             self.last_error = (
                 "Historical candles require authenticated SSID"
             )
-
             return False
 
         return self.send(
@@ -491,53 +508,41 @@ class MarketQX:
             + ']'
         )
 
-    # --------------------------------------------------
-    # STATUS
-    # --------------------------------------------------
+    # ---------------- STATUS ----------------
 
     def status(self):
 
         with self.lock:
-
             return {
                 "connected": self.connected,
                 "running": self.running,
                 "instrument_count": len(self.instruments),
                 "symbols": list(self.instruments.keys()),
                 "last_price": dict(self.last_price),
-                "last_tick_time": dict(
-                    self.last_tick_time
-                ),
+                "last_tick_time": dict(self.last_tick_time),
                 "last_error": self.last_error,
                 "provider": "MarketQX WebSocket",
                 "market_type": "Live tick feed"
             }
 
-    # --------------------------------------------------
-    # CLOSE
-    # --------------------------------------------------
+    # ---------------- CLOSE ----------------
 
     def close(self):
 
         self.stop_event.set()
-
         self.running = False
         self.connected = False
 
         try:
-
             if self.ws:
                 self.ws.close()
-
         except Exception:
             pass
 
         self.ws = None
 
 
-# --------------------------------------------------
-# TEST
-# --------------------------------------------------
+# ---------------- TEST ----------------
 
 if __name__ == "__main__":
 
@@ -548,19 +553,43 @@ if __name__ == "__main__":
 
     client = MarketQX(verbose=True)
 
-    print("Connecting to MarketQX...")
+    print("Connecting...")
 
     if client.connect(wait_instruments=30):
 
-        print("CONNECTED")
-        print("Symbols:", len(client.symbols()))
+        print("Connected:", client.connected)
+        print("Instrument count:", len(client.symbols()))
 
         for symbol in client.symbols():
             print(symbol)
 
-    else:
+        def show_tick(asset, stamp, price):
+            print(
+                "LIVE TICK:",
+                asset,
+                timestamp(stamp),
+                price
+            )
 
-        print("CONNECTION FAILED")
-        print(client.last_error)
+        client.on_tick(show_tick)
+
+        # Test one actual symbol only.
+        symbols = client.symbols()
+
+        if symbols:
+            client.follow(symbols[0], 60)
+            print("Following:", symbols[0])
+
+        else:
+            print("No instrument list received.")
+
+        try:
+            while client.connected:
+                time.sleep(2)
+        except KeyboardInterrupt:
+            pass
+
+    else:
+        print("CONNECTION FAILED:", client.last_error)
 
     client.close()
