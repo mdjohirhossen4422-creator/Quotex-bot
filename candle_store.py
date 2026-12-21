@@ -7,42 +7,32 @@ import sqlite3
 import threading
 import logging
 
-from market_qx_candles import MarketQX
+from market_qx_candles import MarketQX, TARGET_PAIRS
 
 log = logging.getLogger("CandleStore")
 
 DB_PATH = os.getenv("CANDLE_DB", "data/candles.db")
-
-TARGET_PAIRS = (
-    "USDBDT_otc",
-    "AUDCHF_otc",
-)
 
 
 class CandleStore:
 
     def __init__(self, path=None):
         self.path = path or DB_PATH
-
         folder = os.path.dirname(self.path)
         if folder:
             os.makedirs(folder, exist_ok=True)
 
         self.lock = threading.RLock()
+        self.current = {}
         self.init_db()
 
     def connect(self):
-        con = sqlite3.connect(
-            self.path,
-            timeout=30
-        )
+        con = sqlite3.connect(self.path, timeout=30)
         con.execute("PRAGMA journal_mode=WAL")
         return con
 
     def init_db(self):
-
         with self.connect() as con:
-
             con.execute("""
                 CREATE TABLE IF NOT EXISTS candles (
                     pair TEXT NOT NULL,
@@ -56,7 +46,6 @@ class CandleStore:
                     PRIMARY KEY(pair, period, ts)
                 )
             """)
-
             con.execute("""
                 CREATE TABLE IF NOT EXISTS feed_stats (
                     id INTEGER PRIMARY KEY,
@@ -64,107 +53,128 @@ class CandleStore:
                     updated INTEGER DEFAULT 0
                 )
             """)
-
             con.execute("""
                 INSERT OR IGNORE INTO feed_stats
-                (id, ticks, updated)
-                VALUES (1, 0, 0)
+                (id, ticks, updated) VALUES (1, 0, 0)
             """)
 
     def add_candle(self, pair, period, candle):
-
-        if isinstance(candle, dict):
-
-            ts = int(candle.get("time", 0))
-            o = float(candle["open"])
-            h = float(candle["high"])
-            l = float(candle["low"])
-            c = float(candle["close"])
-            v = float(candle.get("volume", 0) or 0)
-
-        else:
-
-            ts, o, h, l, c = candle[:5]
-            v = candle[5] if len(candle) > 5 else 0
-
-            ts = int(ts)
-            o, h, l, c = map(float, (o, h, l, c))
-            v = float(v or 0)
-
-        if ts <= 0:
-            return
+        ts = int(candle["time"])
+        values = (
+            pair, int(period), ts,
+            float(candle["open"]),
+            float(candle["high"]),
+            float(candle["low"]),
+            float(candle["close"]),
+            float(candle.get("volume", 0) or 0)
+        )
 
         with self.lock, self.connect() as con:
-
             con.execute("""
                 INSERT OR REPLACE INTO candles
                 (pair, period, ts, open, high, low, close, volume)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                pair, int(period), ts,
-                o, h, l, c, v
-            ))
+            """, values)
 
-            con.execute("""
-                UPDATE feed_stats
-                SET ticks=ticks+1, updated=?
-                WHERE id=1
-            """, (int(time.time()),))
+    def add_tick(self, pair, price, timestamp=None, period=60):
+        timestamp = float(timestamp or time.time())
+        price = float(price)
+        candle_ts = int(timestamp // period) * period
 
-    def add_candles(self, pair, period, candles):
+        if pair not in TARGET_PAIRS or price <= 0:
+            return None
 
-        for candle in candles:
-            self.add_candle(pair, period, candle)
+        closed = None
+
+        with self.lock:
+            key = (pair, int(period))
+            current = self.current.get(key)
+
+            if current is None:
+                self.current[key] = {
+                    "time": candle_ts,
+                    "open": price,
+                    "high": price,
+                    "low": price,
+                    "close": price,
+                    "volume": 1
+                }
+
+            elif candle_ts == current["time"]:
+                current["high"] = max(current["high"], price)
+                current["low"] = min(current["low"], price)
+                current["close"] = price
+                current["volume"] += 1
+
+            elif candle_ts > current["time"]:
+                closed = dict(current)
+                self.add_candle(pair, period, closed)
+
+                # Do not create synthetic candles for missing minutes.
+                self.current[key] = {
+                    "time": candle_ts,
+                    "open": price,
+                    "high": price,
+                    "low": price,
+                    "close": price,
+                    "volume": 1
+                }
+
+            else:
+                # Ignore late/out-of-order ticks.
+                return None
+
+            with self.connect() as con:
+                con.execute("""
+                    UPDATE feed_stats
+                    SET ticks=ticks+1, updated=?
+                    WHERE id=1
+                """, (int(time.time()),))
+
+        return closed
 
     def get_candles(
-        self,
-        pair,
-        period=60,
-        limit=300,
+        self, pair, period=60, limit=300,
         completed_only=True
     ):
-
         with self.lock, self.connect() as con:
-
             rows = con.execute("""
                 SELECT ts, open, high, low, close, volume
                 FROM candles
                 WHERE pair=? AND period=?
-                ORDER BY ts DESC
-                LIMIT ?
-            """, (
-                pair,
-                int(period),
-                int(limit)
-            )).fetchall()
+                ORDER BY ts DESC LIMIT ?
+            """, (pair, int(period), int(limit))).fetchall()
 
-        return [
-            tuple(row)
-            for row in reversed(rows)
-        ]
+        result = [tuple(row) for row in reversed(rows)]
+
+        if not completed_only:
+            current = self.current_candle(pair, period)
+            if current:
+                result.append((
+                    current["time"], current["open"],
+                    current["high"], current["low"],
+                    current["close"], current["volume"]
+                ))
+
+        return result
 
     def current_candle(self, pair, period=60):
-        return None
+        with self.lock:
+            item = self.current.get((pair, int(period)))
+            return dict(item) if item else None
 
     def count(self):
-
         with self.connect() as con:
-
-            row = con.execute(
+            return int(con.execute(
                 "SELECT COUNT(*) FROM candles"
-            ).fetchone()
-
-        return int(row[0])
+            ).fetchone()[0])
 
     def total_ticks(self):
-
         with self.connect() as con:
-
             row = con.execute(
                 "SELECT ticks FROM feed_stats WHERE id=1"
             ).fetchone()
-
-        return int(row[0])
+        return int(row[0] if row else 0)
 
     def assets(self):
         return list(TARGET_PAIRS)
@@ -172,158 +182,71 @@ class CandleStore:
 
 class MultiFeed:
 
-    def __init__(
-        self,
-        assets=None,
-        periods=None,
-        wait_instruments=45,
-        verbose=True
-    ):
-
+    def __init__(self, assets=None, periods=None,
+                 wait_instruments=45, verbose=True):
         self.assets = list(assets or TARGET_PAIRS)
         self.periods = list(periods or [60])
-
         self.client = MarketQX()
-
         self.store = None
         self.connected = False
         self.running = False
-
         self.last_error = None
-        self.last_poll = None
         self.last_event = None
-
         self.ticks_received = 0
-
-        self.poll_seconds = max(
-            60,
-            int(os.getenv("OTCFEED_POLL_SECONDS", "120"))
-        )
-
+        self.closed_candles = 0
+        self.last_tick = {}
         self.stop_event = threading.Event()
-        self.thread = None
+        self.on_closed = None
 
-    def start(self, store=None):
+        self.client.add_callback(self._on_tick)
 
-        if store is not None:
-            self.store = store
-
-        if self.store is None:
-            raise ValueError(
-                "MultiFeed.start(store) requires CandleStore"
-            )
-
-        if self.running:
+    def _on_tick(self, pair, price, timestamp):
+        if pair not in self.assets or self.store is None:
             return
 
-        self.running = True
-        self.stop_event.clear()
+        self.ticks_received += 1
+        self.last_tick[pair] = int(time.time())
 
-        self.thread = threading.Thread(
-            target=self.run,
-            daemon=True,
-            name="otcfeed-worker"
-        )
-
-        self.thread.start()
-
-    def run(self):
-
-        while not self.stop_event.is_set():
-
-            try:
-
-                if not self.client.connected:
-                    self.client.connect()
-
-                if not self.client.connected:
-
-                    self.connected = False
-                    self.last_error = self.client.last_error
-
-                    self.stop_event.wait(30)
-                    continue
-
-                available = set(
-                    self.client.available_quotex_symbols()
+        try:
+            closed = self.store.add_tick(pair, price, timestamp, 60)
+            if closed:
+                self.closed_candles += 1
+                self.last_event = (
+                    "Closed M1 candle: %s at %s"
+                    % (pair, closed["time"])
                 )
+                if self.on_closed:
+                    self.on_closed(pair, closed)
+        except Exception as exc:
+            self.last_error = str(exc)
+            log.exception("Candle aggregation failed")
 
-                missing = [
-                    p for p in self.assets
-                    if p not in available
-                ]
-
-                if missing:
-
-                    self.last_error = (
-                        "Symbols unavailable: "
-                        + ", ".join(missing)
-                    )
-
-                    log.error(self.last_error)
-
-                for pair in self.assets:
-
-                    if self.stop_event.is_set():
-                        break
-
-                    if pair not in available:
-                        continue
-
-                    candles = self.client.load_history(
-                        pair,
-                        limit=300
-                    )
-
-                    self.store.add_candles(
-                        pair,
-                        60,
-                        candles
-                    )
-
-                    self.ticks_received += len(candles)
-
-                    self.last_event = (
-                        "Saved %s candles for %s"
-                        % (len(candles), pair)
-                    )
-
-                self.connected = self.client.connected
-                self.last_poll = int(time.time())
-
-            except Exception as error:
-
-                self.last_error = str(error)
-                self.connected = False
-
-                log.exception("Feed polling error")
-
-                if "401" in str(error):
-                    self.client.connected = False
-
-            self.stop_event.wait(self.poll_seconds)
+    def start(self, store=None):
+        if store is not None:
+            self.store = store
+        if self.store is None:
+            raise ValueError("MultiFeed.start(store) requires CandleStore")
+        if self.running:
+            return
+        self.running = True
+        self.client.connect()
 
     def status(self):
-
-        client_status = self.client.status()
-
+        status = self.client.status()
         return {
-            "connected": self.connected,
-            "client": client_status,
-            "transport_connected": self.connected,
+            "connected": self.client.connected,
+            "client": status,
+            "transport_connected": self.client.connected,
             "ticks_received": self.ticks_received,
+            "closed_candles": self.closed_candles,
+            "last_tick": dict(self.last_tick),
             "last_event": self.last_event,
-            "last_error": (
-                self.last_error
-                or client_status.get("last_error")
-            ),
-            "last_poll": self.last_poll,
-            "poll_seconds": self.poll_seconds,
-            "provider": "OTCFeed REST"
+            "last_error": self.last_error or status.get("last_error"),
+            "provider": status.get("provider"),
+            "poll_seconds": 0
         }
 
     def stop(self):
-
-        self.stop_event.set()
         self.running = False
-        self.client.close()
+        self.stop_event.set()
+        self.client.close()f
