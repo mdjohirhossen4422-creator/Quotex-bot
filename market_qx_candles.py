@@ -1,15 +1,35 @@
+#!/usr/bin/env python3
+"""
+QX QUANT - OTCFeed M1 Candle Provider
+
+Free API:
+- 15-minute delayed candles
+- REST API only
+- No live tick stream
+- Daily request limit applies
+
+No fake candles or fabricated ticks.
+"""
+
 import os
+import json
 import time
 import logging
 import threading
-import math
-import requests
+import urllib.request
+import urllib.parse
+import urllib.error
 
-from candle_store import CandleStore
+from datetime import datetime, timezone, timedelta
 
 log = logging.getLogger("OTCFeed")
 
-VENUE = os.getenv("OTCHARTS_VENUE", "quotex")
+
+# --------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------
+
+BASE_URL = "https://otcfeed.com"
 
 SYMBOLS = [
     "AUDCHF_otc",
@@ -20,439 +40,557 @@ SYMBOLS = [
 ]
 
 PERIOD = 60
+TIMEFRAME = "1m"
+CANDLE_LIMIT = 200
 
-# Safer free-plan polling interval:
-# 5 requests every 450 seconds = about 960 requests/day.
+# Five pairs, minimum 300 seconds:
+# approximately 1440 requests/day at minimum interval.
 POLL_INTERVAL = max(
-    450,
-    int(os.getenv("OTCFEED_POLL_SECONDS", "450"))
+    300,
+    int(os.getenv("OTCFEED_POLL_SECONDS", "420"))
 )
 
-RATE_LIMIT_COOLDOWN = 3600
+REQUEST_TIMEOUT = 25
+
+# Generic 429 cooldown
+RATE_LIMIT_COOLDOWN = 120
+
+# Daily free-plan limit resets at 00:00 UTC
+DAILY_LIMIT_COOLDOWN = True
 
 
-class OTCFeedError(Exception):
-    pass
-
-
-class RateLimitError(OTCFeedError):
-    pass
+class FeedHTTPError(Exception):
+    def __init__(self, status, message):
+        self.status = status
+        self.message = message
+        super().__init__(
+            f"HTTP {status}: {message}"
+        )
 
 
 class MultiFeed:
 
     def __init__(
         self,
+        store,
         assets=None,
         periods=None,
         wait_instruments=75,
-        verbose=True,
-        store=None
+        verbose=True
     ):
-        self.assets = assets or SYMBOLS
-        self.periods = periods or [60]
-        self.wait_instruments = wait_instruments
+        self.store = store
+
+        self.assets = list(
+            assets or SYMBOLS
+        )
+
+        self.periods = list(
+            periods or [PERIOD]
+        )
+
         self.verbose = verbose
 
-        self.store = store or CandleStore()
-        self.session = requests.Session()
-
-        self.running = False
-        self.thread = None
-
-        self.last_error = None
-        self.connection = "DISCONNECTED"
-
-        self.base_url = os.getenv(
-            "OTCFEED_BASE_URL",
-            "https://otcfeed.com"
-        ).rstrip("/")
-
         self.api_key = os.getenv(
-            "OTCFEED_API_KEY",
-            ""
-        )
+            "OTCFEED_API_KEY", ""
+        ).strip()
 
-        self.venue = os.getenv(
-            "OTCHARTS_VENUE",
-            VENUE
-        )
+        self.connection = "DISCONNECTED"
+        self.last_error = ""
+        self.last_success = None
+
+        self.success_count = 0
+        self.failed_count = 0
+        self.saved_count = 0
+
+        self._stop_event = threading.Event()
+        self._thread = None
+        self._lock = threading.RLock()
 
         self.rate_limited_until = 0
 
-    def _headers(self):
-        headers = {
-            "Accept": "application/json",
-            "User-Agent": "QX-Quant/1.0"
-        }
+    # --------------------------------------------------
+    # STATUS
+    # --------------------------------------------------
 
-        if self.api_key:
-            headers["Authorization"] = (
-                "Bearer " + self.api_key
-            )
+    @property
+    def status(self):
+        return self.connection
 
-        return headers
+    @property
+    def tick_count(self):
+        # REST candle API does not provide tick data.
+        return 0
 
-    def _request(self, symbol, period, limit=200):
-
-        if not self.api_key:
-            raise OTCFeedError(
-                "OTCFEED_API_KEY is missing in Render"
-            )
-
-        if int(period) != 60:
-            raise OTCFeedError(
-                "Only M1 candles are supported"
-            )
-
-        url = self.base_url + "/v1/candles"
-
-        try:
-            response = self.session.get(
-                url,
-                params={
-                    "symbol": symbol,
-                    "tf": "1m",
-                    "limit": int(limit)
-                },
-                headers=self._headers(),
-                timeout=25
-            )
-        except requests.RequestException as exc:
-            raise OTCFeedError(
-                "Network error for "
-                + symbol + ": " + str(exc)
-            )
-
-        if response.status_code == 429:
-            raise RateLimitError(
-                "OTCFeed rate limit reached"
-            )
-
-        try:
-            data = response.json()
-        except ValueError:
-            raise OTCFeedError(
-                "Non-JSON response: HTTP "
-                + str(response.status_code)
-            )
-
-        if response.status_code != 200:
-            if isinstance(data, dict):
-                message = data.get("error", data)
-            else:
-                message = data
-
-            raise OTCFeedError(
-                "HTTP "
-                + str(response.status_code)
-                + ": "
-                + str(message)
-            )
-
-        if not isinstance(data, dict):
-            raise OTCFeedError(
-                "Invalid API response for " + symbol
-            )
-
-        if data.get("ok") is not True:
-            raise OTCFeedError(
-                str(data.get(
-                    "error",
-                    "Invalid OTCFeed response"
-                ))
-            )
-
-        return data
-
-    def _normalize(self, row):
-
-        if not isinstance(row, dict):
-            return None
-
-        try:
-            if row.get("complete") is False:
-                return None
-
-            ts = row.get(
-                "time",
-                row.get("timestamp", row.get("t"))
-            )
-
-            op = row.get("open", row.get("o"))
-            hi = row.get("high", row.get("h"))
-            lo = row.get("low", row.get("l"))
-            cl = row.get("close", row.get("c"))
-
-            if any(
-                value is None
-                for value in (ts, op, hi, lo, cl)
-            ):
-                return None
-
-            ts = int(float(ts))
-
-            if ts > 10_000_000_000:
-                ts //= 1000
-
-            op, hi, lo, cl = map(
-                float,
-                (op, hi, lo, cl)
-            )
-
-            if not all(
-                math.isfinite(x)
-                for x in (op, hi, lo, cl)
-            ):
-                return None
-
-            if hi < max(op, cl):
-                return None
-
-            if lo > min(op, cl):
-                return None
-
-            if hi < lo:
-                return None
-
-            return {
-                "timestamp": ts,
-                "open": op,
-                "high": hi,
-                "low": lo,
-                "close": cl
-            }
-
-        except (
-            TypeError,
-            ValueError,
-            OverflowError
-        ):
-            return None
-
-    def fetch_candles(
-        self,
-        symbol,
-        period=60,
-        limit=200
-    ):
-
-        data = self._request(
-            symbol,
-            period,
-            limit
+    @property
+    def running(self):
+        return (
+            self._thread is not None
+            and self._thread.is_alive()
         )
 
-        rows = data.get("candles", [])
+    def _set_status(self, status, error=""):
+        with self._lock:
+            self.connection = status
+            self.last_error = str(error or "")
 
-        if not isinstance(rows, list):
-            raise OTCFeedError(
-                "Invalid candles field: " + symbol
+        if self.verbose:
+            log.info(
+                "OTCFeed status: %s | %s",
+                status,
+                error
+            )
+
+    # --------------------------------------------------
+    # DAILY RATE LIMIT RESET
+    # --------------------------------------------------
+
+    def _seconds_until_utc_reset(self):
+        now = datetime.now(timezone.utc)
+
+        tomorrow = (
+            now.date() + timedelta(days=1)
+        )
+
+        reset_time = datetime(
+            tomorrow.year,
+            tomorrow.month,
+            tomorrow.day,
+            0, 0, 5,
+            tzinfo=timezone.utc
+        )
+
+        return max(
+            60,
+            int((reset_time - now).total_seconds())
+        )
+
+    def _handle_rate_limit(self, message):
+        msg = str(message).lower()
+
+        daily_words = (
+            "daily",
+            "per day",
+            "2000",
+            "today",
+            "daily limit"
+        )
+
+        is_daily = any(
+            word in msg for word in daily_words
+        )
+
+        if DAILY_LIMIT_COOLDOWN and is_daily:
+            wait_seconds = (
+                self._seconds_until_utc_reset()
+            )
+
+            self.rate_limited_until = (
+                time.time() + wait_seconds
+            )
+
+            self._set_status(
+                "RATE_LIMITED",
+                "Daily API limit reached. "
+                "Waiting for 00:00 UTC reset."
+            )
+
+            log.warning(
+                "Daily limit reached. Waiting %s seconds.",
+                wait_seconds
+            )
+
+        else:
+            wait_seconds = RATE_LIMIT_COOLDOWN
+
+            self.rate_limited_until = (
+                time.time() + wait_seconds
+            )
+
+            self._set_status(
+                "RATE_LIMITED",
+                "API rate limit reached. "
+                "Waiting before retry."
+            )
+
+            log.warning(
+                "Rate limit reached. Waiting %s seconds.",
+                wait_seconds
+            )
+
+    def _wait(self, seconds):
+        end = time.time() + max(0, seconds)
+
+        while not self._stop_event.is_set():
+            remaining = end - time.time()
+
+            if remaining <= 0:
+                return
+
+            self._stop_event.wait(
+                min(remaining, 5)
+            )
+
+    # --------------------------------------------------
+    # HTTP REQUEST
+    # --------------------------------------------------
+
+    def _request(self, path, params=None):
+
+        if not self.api_key:
+            raise FeedHTTPError(
+                401,
+                "OTCFEED_API_KEY is missing in Render Environment."
+            )
+
+        query = urllib.parse.urlencode(
+            params or {}
+        )
+
+        url = BASE_URL + path
+
+        if query:
+            url += "?" + query
+
+        request = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": (
+                    "Bearer " + self.api_key
+                ),
+                "Accept": "application/json",
+                "User-Agent": "QX-QUANT/1.0"
+            },
+            method="GET"
+        )
+
+        try:
+            with urllib.request.urlopen(
+                request,
+                timeout=REQUEST_TIMEOUT
+            ) as response:
+
+                raw = response.read().decode(
+                    "utf-8",
+                    errors="replace"
+                )
+
+                data = json.loads(raw)
+
+                if not isinstance(data, dict):
+                    raise FeedHTTPError(
+                        response.status,
+                        "Invalid JSON response."
+                    )
+
+                if not data.get("ok", False):
+                    raise FeedHTTPError(
+                        response.status,
+                        data.get(
+                            "error",
+                            "API returned ok=false"
+                        )
+                    )
+
+                return data
+
+        except urllib.error.HTTPError as exc:
+
+            try:
+                body = exc.read().decode(
+                    "utf-8",
+                    errors="replace"
+                )
+
+                try:
+                    error_data = json.loads(body)
+                    message = error_data.get(
+                        "error", body
+                    )
+                except Exception:
+                    message = body
+
+            except Exception:
+                message = str(exc)
+
+            raise FeedHTTPError(
+                exc.code,
+                message
+            )
+
+        except urllib.error.URLError as exc:
+            raise RuntimeError(
+                "Network error: " + str(exc.reason)
+            )
+
+        except TimeoutError:
+            raise RuntimeError(
+                "OTCFeed request timed out."
+            )
+
+    # --------------------------------------------------
+    # FETCH ONE SYMBOL
+    # --------------------------------------------------
+
+    def fetch_symbol(self, symbol):
+
+        data = self._request(
+            "/v1/candles",
+            {
+                "symbol": symbol,
+                "tf": TIMEFRAME,
+                "limit": CANDLE_LIMIT
+            }
+        )
+
+        candles = data.get("candles", [])
+
+        if not isinstance(candles, list):
+            raise RuntimeError(
+                "Invalid candle list for " + symbol
             )
 
         saved = 0
+        skipped = 0
 
-        for raw in rows:
-            candle = self._normalize(raw)
+        for candle in candles:
 
-            if candle is None:
+            if not isinstance(candle, dict):
+                skipped += 1
+                continue
+
+            # Do not save unfinished candles.
+            if candle.get("complete") is False:
+                skipped += 1
                 continue
 
             try:
-                if self.store.save_candle(
+                normalized = {
+                    "timestamp": candle.get(
+                        "time",
+                        candle.get("timestamp")
+                    ),
+                    "open": candle.get("open"),
+                    "high": candle.get("high"),
+                    "low": candle.get("low"),
+                    "close": candle.get("close")
+                }
+
+                ok = self.store.save_candle(
                     symbol,
-                    period,
-                    candle
-                ):
-                    saved += 1
-            except Exception as exc:
-                log.exception(
-                    "Candle save failed: %s",
-                    symbol
+                    PERIOD,
+                    normalized
                 )
-                raise OTCFeedError(
-                    "Candle save failed for "
-                    + symbol + ": " + str(exc)
+
+                if ok:
+                    saved += 1
+                else:
+                    skipped += 1
+
+            except Exception:
+                skipped += 1
+                log.exception(
+                    "Candle save error: %s",
+                    symbol
                 )
 
         log.info(
-            "OTCFeed %s received=%s saved=%s",
+            "%s | received=%s saved=%s skipped=%s",
             symbol,
-            len(rows),
-            saved
+            len(candles),
+            saved,
+            skipped
         )
 
         return saved
 
-    def get_candles(
-        self,
-        asset,
-        period=60,
-        limit=200,
-        completed_only=True,
-        **kwargs
-    ):
-        return self.store.get_candles(
-            asset,
-            period=period,
-            limit=limit,
-            completed_only=completed_only
-        )
+    # --------------------------------------------------
+    # POLL ALL SYMBOLS
+    # --------------------------------------------------
 
-    def _wait(self, seconds):
+    def poll_once(self):
 
-        end_time = time.monotonic() + seconds
+        success = 0
+        failed = 0
+        total_saved = 0
 
-        while self.running:
-            remaining = end_time - time.monotonic()
+        for symbol in self.assets:
 
-            if remaining <= 0:
+            if self._stop_event.is_set():
                 break
 
-            time.sleep(min(remaining, 1))
+            try:
+                saved = self.fetch_symbol(symbol)
+
+                success += 1
+                total_saved += saved
+
+            except FeedHTTPError as exc:
+
+                failed += 1
+
+                log.error(
+                    "%s API error: %s",
+                    symbol,
+                    exc
+                )
+
+                if exc.status == 429:
+                    self._handle_rate_limit(
+                        exc.message
+                    )
+                    break
+
+                if exc.status == 401:
+                    self._set_status(
+                        "AUTH_ERROR",
+                        "API key invalid or revoked."
+                    )
+                    break
+
+                if exc.status == 403:
+                    self._set_status(
+                        "PLAN_ERROR",
+                        str(exc)
+                    )
+
+            except Exception as exc:
+
+                failed += 1
+
+                log.exception(
+                    "Feed error for %s",
+                    symbol
+                )
+
+                self.last_error = str(exc)
+
+            # Small spacing between requests
+            self._wait(2)
+
+        self.success_count = success
+        self.failed_count = failed
+        self.saved_count += total_saved
+
+        if self.connection == "RATE_LIMITED":
+            return
+
+        if self.connection in (
+            "AUTH_ERROR",
+            "PLAN_ERROR"
+        ):
+            return
+
+        if success > 0:
+
+            self.last_success = int(time.time())
+
+            if failed:
+                self._set_status(
+                    "PARTIAL",
+                    f"{success} pairs successful; "
+                    f"{failed} pairs failed."
+                )
+            else:
+                self._set_status(
+                    "CONNECTED",
+                    ""
+                )
+
+        else:
+            self._set_status(
+                "ERROR",
+                self.last_error or "No pair returned data."
+            )
+
+    # --------------------------------------------------
+    # BACKGROUND LOOP
+    # --------------------------------------------------
 
     def _loop(self):
 
-        while self.running:
+        log.info(
+            "OTCFeed started. Symbols=%s Poll=%ss",
+            self.assets,
+            POLL_INTERVAL
+        )
+
+        while not self._stop_event.is_set():
+
+            if not self.api_key:
+                self._set_status(
+                    "AUTH_ERROR",
+                    "OTCFEED_API_KEY is missing."
+                )
+
+                self._wait(300)
+                continue
 
             if time.time() < self.rate_limited_until:
+
                 remaining = int(
                     self.rate_limited_until - time.time()
                 )
 
-                self.connection = "RATE_LIMITED"
-
-                log.warning(
-                    "OTCFeed cooldown: %s seconds",
-                    remaining
+                self._set_status(
+                    "RATE_LIMITED",
+                    f"Waiting {remaining} seconds."
                 )
 
-                self._wait(remaining)
+                self._wait(min(remaining, 30))
                 continue
 
-            total = 0
-            success_count = 0
-            errors = []
+            self.poll_once()
 
-            for symbol in self.assets:
+            if self._stop_event.is_set():
+                break
 
-                if not self.running:
-                    break
+            if self.connection == "RATE_LIMITED":
+                continue
 
-                for period in self.periods:
+            if self.connection == "AUTH_ERROR":
+                self._wait(900)
+                continue
 
-                    if not self.running:
-                        break
-
-                    try:
-                        saved = self.fetch_candles(
-                            symbol,
-                            period,
-                            limit=200
-                        )
-
-                        total += saved
-                        success_count += 1
-
-                    except RateLimitError as exc:
-
-                        self.last_error = str(exc)
-                        self.connection = "RATE_LIMITED"
-
-                        self.rate_limited_until = (
-                            time.time()
-                            + RATE_LIMIT_COOLDOWN
-                        )
-
-                        log.error(
-                            "Rate limit reached. "
-                            "Stopping requests for cooldown."
-                        )
-
-                        break
-
-                    except Exception as exc:
-
-                        errors.append(
-                            symbol + ": " + str(exc)
-                        )
-
-                        log.exception(
-                            "Pair fetch failed: %s",
-                            symbol
-                        )
-
-                    # Small gap between requests.
-                    self._wait(3)
-
-                if self.rate_limited_until > time.time():
-                    break
-
-            if self.rate_limited_until > time.time():
-                pass
-
-            elif success_count > 0:
-                self.connection = "CONNECTED"
-
-                if errors:
-                    self.last_error = " | ".join(errors)
-                else:
-                    self.last_error = None
-
-                log.info(
-                    "OTCFeed cycle complete: "
-                    "successful=%s saved=%s errors=%s",
-                    success_count,
-                    total,
-                    len(errors)
-                )
-
-            else:
-                self.connection = "ERROR"
-
-                if errors:
-                    self.last_error = " | ".join(errors)
-                else:
-                    self.last_error = (
-                        "No successful candle requests"
-                    )
+            if self.connection == "PLAN_ERROR":
+                self._wait(900)
+                continue
 
             self._wait(POLL_INTERVAL)
+
+        log.info("OTCFeed stopped.")
+
+    # --------------------------------------------------
+    # START / STOP
+    # --------------------------------------------------
 
     def start(self):
 
         if self.running:
+            log.info("OTCFeed already running.")
             return
 
-        self.running = True
+        self._stop_event.clear()
 
-        self.thread = threading.Thread(
+        self._thread = threading.Thread(
             target=self._loop,
-            daemon=True,
-            name="OTCFeedWorker"
+            name="OTCFeedWorker",
+            daemon=True
         )
 
-        self.thread.start()
+        self._thread.start()
 
-        log.info(
-            "OTCFeed started. Poll interval=%s seconds",
-            POLL_INTERVAL
-        )
+        log.info("OTCFeed worker started.")
 
     def stop(self):
 
-        self.running = False
+        self._stop_event.set()
 
-        if self.thread and self.thread.is_alive():
-            self.thread.join(timeout=5)
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=10)
 
-        self.session.close()
-        self.connection = "DISCONNECTED"
+        self._set_status("DISCONNECTED")
 
-    @property
-    def candle_count(self):
-        return self.store.count()
+        log.info("OTCFeed stopped.")
 
-    @property
-    def tick_count(self):
-        return 0
+    def close(self):
+        self.stop()
