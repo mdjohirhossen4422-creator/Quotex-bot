@@ -3,160 +3,295 @@
 
 import os
 import sqlite3
+import threading
 import time
-from pathlib import Path
 
 
 class CandleStore:
     def __init__(self, db_path=None):
         self.db_path = db_path or os.getenv(
-            "CANDLE_DB", "data/candles.db"
+            "CANDLE_DB", "/app/data/candles.db"
         )
-        Path(self.db_path).parent.mkdir(
-            parents=True, exist_ok=True
-        )
-        self.initialize()
 
-    def connect(self):
-        db = sqlite3.connect(
+        folder = os.path.dirname(self.db_path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+
+        self.lock = threading.RLock()
+        self._init_db()
+
+    def _connect(self):
+        conn = sqlite3.connect(
             self.db_path,
-            timeout=30
+            timeout=30,
+            check_same_thread=False
         )
-        db.execute("PRAGMA journal_mode=WAL")
-        return db
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        return conn
 
-    def initialize(self):
-        with self.connect() as db:
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS candles (
-                    symbol TEXT NOT NULL,
-                    timestamp INTEGER NOT NULL,
-                    open REAL NOT NULL,
-                    high REAL NOT NULL,
-                    low REAL NOT NULL,
-                    close REAL NOT NULL,
-                    volume REAL DEFAULT 0,
-                    complete INTEGER DEFAULT 0,
-                    source TEXT DEFAULT '',
-                    PRIMARY KEY(symbol, timestamp)
-                )
-            """)
+    def _init_db(self):
+        with self.lock:
+            with self._connect() as conn:
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS candles (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        symbol TEXT NOT NULL,
+                        period INTEGER NOT NULL DEFAULT 60,
+                        timestamp INTEGER NOT NULL,
+                        open REAL NOT NULL,
+                        high REAL NOT NULL,
+                        low REAL NOT NULL,
+                        close REAL NOT NULL,
+                        volume REAL DEFAULT 0,
+                        UNIQUE(symbol, period, timestamp)
+                    )
+                """)
 
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS ticks (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    symbol TEXT NOT NULL,
-                    timestamp REAL NOT NULL,
-                    price REAL NOT NULL
-                )
-            """)
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS ticks (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        symbol TEXT NOT NULL,
+                        timestamp REAL NOT NULL,
+                        price REAL NOT NULL
+                    )
+                """)
 
-            db.execute("""
-                CREATE INDEX IF NOT EXISTS idx_candles
-                ON candles(symbol, timestamp)
-            """)
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS feed_status (
+                        symbol TEXT PRIMARY KEY,
+                        status TEXT,
+                        last_tick REAL DEFAULT 0,
+                        error TEXT
+                    )
+                """)
 
-            db.execute("""
-                CREATE INDEX IF NOT EXISTS idx_ticks
-                ON ticks(symbol, timestamp)
-            """)
+                conn.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_candles_symbol_time
+                    ON candles(symbol, period, timestamp)
+                """)
 
-    def add_tick(self, symbol, timestamp, price):
-        with self.connect() as db:
-            db.execute("""
-                INSERT INTO ticks(symbol, timestamp, price)
-                VALUES (?, ?, ?)
-            """, (
-                str(symbol).upper(),
-                float(timestamp),
-                float(price)
-            ))
+                conn.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_ticks_symbol_time
+                    ON ticks(symbol, timestamp)
+                """)
 
     def add_candle(
-        self, symbol, timestamp, open_price,
-        high, low, close, volume=0,
-        complete=1, source="MarketQX"
+        self,
+        symbol,
+        timestamp,
+        open_price,
+        high,
+        low,
+        close,
+        volume=0,
+        period=60
     ):
-        with self.connect() as db:
-            db.execute("""
-                INSERT INTO candles(
-                    symbol, timestamp, open, high,
-                    low, close, volume, complete, source
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(symbol, timestamp)
-                DO UPDATE SET
-                    open=excluded.open,
-                    high=excluded.high,
-                    low=excluded.low,
-                    close=excluded.close,
-                    volume=excluded.volume,
-                    complete=excluded.complete,
-                    source=excluded.source
-            """, (
-                str(symbol).upper(),
-                int(timestamp),
-                float(open_price),
-                float(high),
-                float(low),
-                float(close),
-                float(volume or 0),
-                int(bool(complete)),
-                str(source)
-            ))
+        symbol = str(symbol).upper()
+        timestamp = int(timestamp)
+
+        values = (
+            symbol,
+            int(period),
+            timestamp,
+            float(open_price),
+            float(high),
+            float(low),
+            float(close),
+            float(volume)
+        )
+
+        with self.lock:
+            with self._connect() as conn:
+                conn.execute("""
+                    INSERT INTO candles
+                    (symbol, period, timestamp, open, high, low, close, volume)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(symbol, period, timestamp)
+                    DO UPDATE SET
+                        high = MAX(candles.high, excluded.high),
+                        low = MIN(candles.low, excluded.low),
+                        close = excluded.close,
+                        volume = excluded.volume
+                """, values)
+
+        return True
+
+    def add_tick(self, symbol, price, timestamp=None):
+        symbol = str(symbol).upper()
+        price = float(price)
+        timestamp = float(timestamp or time.time())
+
+        if price <= 0:
+            return False
+
+        with self.lock:
+            with self._connect() as conn:
+                conn.execute("""
+                    INSERT INTO ticks(symbol, timestamp, price)
+                    VALUES (?, ?, ?)
+                """, (symbol, timestamp, price))
+
+        return True
 
     def get_candles(
-        self, symbol, limit=120, completed_only=True
+        self,
+        symbol,
+        period=60,
+        limit=100,
+        completed_only=True
     ):
+        symbol = str(symbol).upper()
+        period = int(period)
+        limit = max(1, min(int(limit), 5000))
+
+        now = int(time.time())
+        params = [symbol, period]
+
         sql = """
-            SELECT timestamp, open, high, low, close
+            SELECT timestamp, open, high, low, close, volume
             FROM candles
-            WHERE symbol=?
+            WHERE symbol = ? AND period = ?
         """
-        params = [str(symbol).upper()]
 
         if completed_only:
-            sql += " AND complete=1"
+            sql += " AND timestamp + ? <= ?"
+            params.extend([period, now])
 
         sql += " ORDER BY timestamp DESC LIMIT ?"
-        params.append(int(limit))
+        params.append(limit)
 
-        with self.connect() as db:
-            rows = db.execute(sql, params).fetchall()
+        with self.lock:
+            with self._connect() as conn:
+                rows = conn.execute(sql, params).fetchall()
 
-        return list(reversed(rows))
+        rows = list(reversed(rows))
+
+        # Tuple format: timestamp, open, high, low, close
+        return [
+            (
+                int(r["timestamp"]),
+                float(r["open"]),
+                float(r["high"]),
+                float(r["low"]),
+                float(r["close"])
+            )
+            for r in rows
+        ]
+
+    def get_latest_tick(self, symbol):
+        with self.lock:
+            with self._connect() as conn:
+                row = conn.execute("""
+                    SELECT timestamp, price
+                    FROM ticks
+                    WHERE symbol = ?
+                    ORDER BY timestamp DESC
+                    LIMIT 1
+                """, (str(symbol).upper(),)).fetchone()
+
+        if not row:
+            return None
+
+        return {
+            "timestamp": row["timestamp"],
+            "price": row["price"]
+        }
+
+    def count(self, symbol=None, period=60):
+        with self.lock:
+            with self._connect() as conn:
+                if symbol:
+                    row = conn.execute("""
+                        SELECT COUNT(*) AS total
+                        FROM candles
+                        WHERE symbol = ? AND period = ?
+                    """, (str(symbol).upper(), int(period))).fetchone()
+                else:
+                    row = conn.execute("""
+                        SELECT COUNT(*) AS total FROM candles
+                    """).fetchone()
+
+        return int(row["total"])
+
+    def tick_count(self, symbol=None):
+        with self.lock:
+            with self._connect() as conn:
+                if symbol:
+                    row = conn.execute("""
+                        SELECT COUNT(*) AS total FROM ticks
+                        WHERE symbol = ?
+                    """, (str(symbol).upper(),)).fetchone()
+                else:
+                    row = conn.execute("""
+                        SELECT COUNT(*) AS total FROM ticks
+                    """).fetchone()
+
+        return int(row["total"])
 
     def stats(self):
-        with self.connect() as db:
-            candles = db.execute(
-                "SELECT COUNT(*) FROM candles"
-            ).fetchone()[0]
+        with self.lock:
+            with self._connect() as conn:
+                candles = conn.execute(
+                    "SELECT COUNT(*) FROM candles"
+                ).fetchone()[0]
 
-            completed = db.execute(
-                "SELECT COUNT(*) FROM candles WHERE complete=1"
-            ).fetchone()[0]
+                ticks = conn.execute(
+                    "SELECT COUNT(*) FROM ticks"
+                ).fetchone()[0]
 
-            ticks = db.execute(
-                "SELECT COUNT(*) FROM ticks"
-            ).fetchone()[0]
-
-            last_tick = db.execute(
-                "SELECT MAX(timestamp) FROM ticks"
-            ).fetchone()[0]
+                pairs = conn.execute(
+                    "SELECT COUNT(DISTINCT symbol) FROM candles"
+                ).fetchone()[0]
 
         return {
             "candles": int(candles),
-            "completed_candles": int(completed),
             "ticks": int(ticks),
-            "last_tick": last_tick
+            "pairs": int(pairs)
         }
 
-    def clear_old_ticks(self, keep=50000):
-        with self.connect() as db:
-            db.execute("""
-                DELETE FROM ticks
-                WHERE id NOT IN (
-                    SELECT id FROM ticks
-                    ORDER BY id DESC LIMIT ?
-                )
-            """, (int(keep),))
+    def get_stats(self):
+        return self.stats()
+
+    def set_feed_status(
+        self, symbol, status, error=None, last_tick=None
+    ):
+        symbol = str(symbol).upper()
+        last_tick = float(last_tick or 0)
+
+        with self.lock:
+            with self._connect() as conn:
+                conn.execute("""
+                    INSERT INTO feed_status
+                    (symbol, status, last_tick, error)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(symbol)
+                    DO UPDATE SET
+                        status = excluded.status,
+                        last_tick = CASE
+                            WHEN excluded.last_tick > 0
+                            THEN excluded.last_tick
+                            ELSE feed_status.last_tick
+                        END,
+                        error = excluded.error
+                """, (symbol, str(status), last_tick, error))
+
+    def get_feed_status(self, symbol=None):
+        with self.lock:
+            with self._connect() as conn:
+                if symbol:
+                    row = conn.execute("""
+                        SELECT * FROM feed_status WHERE symbol = ?
+                    """, (str(symbol).upper(),)).fetchone()
+
+                    return dict(row) if row else None
+
+                rows = conn.execute("""
+                    SELECT * FROM feed_status
+                """).fetchall()
+
+        return [dict(r) for r in rows]
+
+    def close(self):
+        pass
