@@ -1,7 +1,7 @@
 import os
 import sqlite3
 import threading
-import time
+import math
 
 
 class CandleStore:
@@ -14,6 +14,7 @@ class CandleStore:
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=30)
         db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA busy_timeout=30000")
         return db
 
     def _init_db(self):
@@ -39,38 +40,46 @@ class CandleStore:
             """)
 
     def save_candle(self, asset, period, candle):
-        if isinstance(candle, dict):
-            ts = candle.get("timestamp", candle.get("time", candle.get("t")))
-            op = candle.get("open", candle.get("o"))
-            hi = candle.get("high", candle.get("h"))
-            lo = candle.get("low", candle.get("l"))
-            cl = candle.get("close", candle.get("c"))
-        else:
-            # Accepted order: [timestamp, open, close, high, low]
-            if len(candle) < 5:
+        try:
+            if isinstance(candle, dict):
+                ts = candle.get("timestamp", candle.get("time", candle.get("t")))
+                op = candle.get("open", candle.get("o"))
+                hi = candle.get("high", candle.get("h"))
+                lo = candle.get("low", candle.get("l"))
+                cl = candle.get("close", candle.get("c"))
+            else:
+                if len(candle) < 5:
+                    return False
+                # Format: timestamp, open, close, high, low
+                ts, op, cl, hi, lo = candle[:5]
+
+            if any(v is None for v in (ts, op, hi, lo, cl)):
                 return False
-            ts, op, cl, hi, lo = candle[:5]
 
-        if any(v is None for v in (ts, op, hi, lo, cl)):
+            ts = int(float(ts))
+            if ts > 10_000_000_000:
+                ts //= 1000
+
+            op, hi, lo, cl = map(float, (op, hi, lo, cl))
+
+            if not all(math.isfinite(v) for v in (op, hi, lo, cl)):
+                return False
+
+            if hi < lo:
+                return False
+
+            with self.lock, self._connect() as db:
+                db.execute("""
+                    INSERT OR REPLACE INTO candles
+                    (symbol, period, timestamp, open, high, low, close)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (str(asset), int(period), ts, op, hi, lo, cl))
+
+            return True
+
+        except (TypeError, ValueError, OverflowError, sqlite3.Error):
             return False
 
-        ts = int(float(ts))
-        if ts > 10_000_000_000:
-            ts //= 1000
-
-        values = (float(op), float(hi), float(lo), float(cl))
-        if not all(map(lambda x: x == x and abs(x) != float("inf"), values)):
-            return False
-
-        with self.lock, self._connect() as db:
-            db.execute("""
-                INSERT OR REPLACE INTO candles
-                (symbol, period, timestamp, open, high, low, close)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (str(asset), int(period), ts, *values))
-        return True
-
-    # Backward-compatible method for older files.
     def add_candle(self, asset, *args):
         if len(args) == 1:
             period, candle = 60, args[0]
@@ -80,31 +89,65 @@ class CandleStore:
             period = 60
             ts, op, hi, lo, cl = args
             candle = {
-                "timestamp": ts, "open": op,
-                "high": hi, "low": lo, "close": cl
+                "timestamp": ts,
+                "open": op,
+                "high": hi,
+                "low": lo,
+                "close": cl
             }
         else:
-            raise TypeError("add_candle expects (asset, candle) or (asset, period, candle)")
+            raise TypeError(
+                "add_candle expects (asset, candle), "
+                "(asset, period, candle), or five candle values"
+            )
+
         return self.save_candle(asset, period, candle)
 
-    def get_candles(self, asset, period=60, limit=200):
-        with self.lock, self._connect() as db:
-            rows = db.execute("""
-                SELECT timestamp, open, close, high, low
-                FROM candles
-                WHERE symbol=? AND period=?
-                ORDER BY timestamp DESC LIMIT ?
-            """, (str(asset), int(period), int(limit))).fetchall()
-        return list(reversed(rows))
+    def get_candles(
+        self,
+        asset,
+        period=60,
+        limit=200,
+        completed_only=False,
+        **kwargs
+    ):
+        try:
+            limit = max(1, min(int(limit), 5000))
+            period = int(period)
+
+            with self.lock, self._connect() as db:
+                rows = db.execute("""
+                    SELECT timestamp, open, close, high, low
+                    FROM candles
+                    WHERE symbol=? AND period=?
+                    ORDER BY timestamp DESC
+                    LIMIT ?
+                """, (str(asset), period, limit)).fetchall()
+
+            # Feed stores completed candles only.
+            return list(reversed(rows))
+
+        except (TypeError, ValueError, sqlite3.Error):
+            return []
 
     def count(self):
         with self.lock, self._connect() as db:
-            row = db.execute("SELECT COUNT(*) FROM candles").fetchone()
+            row = db.execute(
+                "SELECT COUNT(*) FROM candles"
+            ).fetchone()
+        return int(row[0] or 0)
+
+    def count_symbol(self, asset, period=60):
+        with self.lock, self._connect() as db:
+            row = db.execute("""
+                SELECT COUNT(*) FROM candles
+                WHERE symbol=? AND period=?
+            """, (str(asset), int(period))).fetchone()
         return int(row[0] or 0)
 
     @property
     def tick_count(self):
-        # OTCFeed REST candles do not provide raw ticks.
+        # OTCFeed REST does not provide raw ticks.
         return 0
 
     def close(self):
