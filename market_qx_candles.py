@@ -1,435 +1,234 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-
-"""
-QX QUANT - MARKET QX WEBSOCKET CONNECTOR
-Python 3.12
-M1 tick/candle storage connector.
-
-Important:
-This connector does not bypass provider access controls.
-The provider's actual subscription protocol must be documented
-and authorized before subscribing to instruments.
-"""
-
-import json
+import os
 import time
-import threading
+import json
 import logging
+import threading
+import requests
 
-try:
-    import websocket
-except ImportError:
-    websocket = None
+BASE = "https://otcharts.com"
+KEY = os.getenv("OTCHARTS_API_KEY", "").strip()
+VENUE = os.getenv("OTCHARTS_VENUE", "quotex").strip()
+PERIOD = 60
 
-
-FEED_URL = "wss://ws2.market-qx.info/socket.io/"
-PERIODS = [60]
-
-RECONNECT_DELAY = 15
-MAX_RECONNECT_DELAY = 120
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s"
-)
-log = logging.getLogger("MARKET_QX")
-
-
-def timestamp(value=None):
-    if value is None:
-        return time.time()
-
-    try:
-        value = float(value)
-        if value > 10_000_000_000:
-            value /= 1000.0
-        return value
-    except (ValueError, TypeError):
-        return time.time()
-
-
-def classify_source(symbol):
-    symbol = str(symbol).upper()
-    return "otc" if "OTC" in symbol else "live"
-
-
-def _first(data, keys):
-    for key in keys:
-        if key in data and data[key] is not None:
-            return data[key]
-    return None
+log = logging.getLogger("OTCHARTS")
 
 
 class MultiFeed:
-    def __init__(
-        self,
-        assets=None,
-        periods=None,
-        wait_instruments=75,
-        verbose=True,
-        store=None,
-        url=None,
-        **kwargs
-    ):
-        self.assets = list(assets or [])
-        self.periods = list(periods or PERIODS)
-        self.wait_instruments = wait_instruments
-        self.verbose = verbose
+    def __init__(self, assets=None, periods=None, store=None, **kwargs):
         self.store = store
-        self.url = url or FEED_URL
-
+        self.assets = []
+        self.periods = periods or [60]
         self.connected = False
         self.running = False
         self.error = None
-        self.last_message = None
-        self.last_tick = 0
         self.tick_count = 0
         self.candle_count = 0
-        self.event_count = 0
-
-        self.ws = None
+        self.last_tick = None
         self.thread = None
-        self.lock = threading.RLock()
         self.stop_event = threading.Event()
+        self.session = requests.Session()
+        self.session.headers.update({
+            "Authorization": f"Bearer {KEY}",
+            "User-Agent": "QX-Quant-Dashboard/1.0",
+            "Accept": "application/json"
+        })
 
-    def _log(self, message):
-        if self.verbose:
-            log.info("%s", message)
-
-    def _set_error(self, error):
-        message = str(error)
-        if "403" in message or "forbidden" in message.lower():
-            message = "BLOCKED_403: MarketQX rejected WebSocket access"
-        with self.lock:
-            self.error = message
-            self.connected = False
-        log.error("MARKET QX: %s", message)
-
-    def _on_open(self, ws):
-        self._log("WebSocket transport opened")
-        try:
-            # Socket.IO namespace connection for Engine.IO v3.
-            ws.send("40")
-        except Exception as exc:
-            self._set_error(exc)
-
-    def _on_message(self, ws, message):
-        self.last_message = time.time()
-
-        if not isinstance(message, str):
-            return
-
-        # Engine.IO ping -> pong
-        if message == "2":
-            try:
-                ws.send("3")
-            except Exception as exc:
-                self._set_error(exc)
-            return
-
-        # Engine.IO open packet
-        if message.startswith("0"):
-            try:
-                packet = json.loads(message[1:])
-                self._log(
-                    "Engine.IO handshake received; sid="
-                    + str(packet.get("sid", "unknown"))
-                )
-            except Exception:
-                self._log("Engine.IO open packet received")
-            return
-
-        # Socket.IO namespace connected
-        if message == "40":
-            with self.lock:
-                self.connected = True
-                self.error = None
-            self._log("Socket.IO namespace connected")
-            return
-
-        # Socket.IO event packet
-        if message.startswith("42"):
-            try:
-                payload = json.loads(message[2:])
-                if isinstance(payload, list):
-                    self._handle_event(payload)
-            except Exception as exc:
-                self._log("Event parse error: " + str(exc))
-            return
-
-        if message.startswith("41"):
-            self._set_error("Socket.IO namespace disconnected")
-            return
-
-        if message.startswith("44"):
-            self._set_error("Socket.IO namespace rejected by provider")
-            return
-
-        if message.startswith("5"):
-            self._log("Engine.IO upgrade packet received")
-
-    def _walk_dicts(self, value):
-        """Yield dictionaries nested inside an event payload."""
-        if isinstance(value, dict):
-            yield value
-            for child in value.values():
-                yield from self._walk_dicts(child)
-        elif isinstance(value, list):
-            for child in value:
-                yield from self._walk_dicts(child)
-
-    def _parse_tick(self, data):
-        symbol = _first(
-            data,
-            ("symbol", "asset", "pair", "instrument", "ticker")
+    def _get(self, path, params=None, stream=False):
+        if not KEY:
+            raise RuntimeError("OTCHARTS_API_KEY is missing")
+        response = self.session.get(
+            BASE + path,
+            params=params,
+            timeout=(15, 60 if stream else 25),
+            stream=stream
         )
-        price = _first(
-            data,
-            ("price", "rate", "bid", "last_price")
+        if response.status_code != 200:
+            body = response.text[:300]
+            raise RuntimeError(
+                f"OTCharts HTTP {response.status_code}: {body}"
+            )
+        return response
+
+    @staticmethod
+    def _clean(value):
+        return "".join(c for c in str(value).upper() if c.isalnum())
+
+    def _catalogue(self):
+        data = self._get(
+            "/v1/symbols", {"venue": VENUE}
+        ).json()
+        return data.get("symbols", [])
+
+    def _find_symbol(self, catalogue, aliases):
+        wanted = {self._clean(x) for x in aliases}
+        for item in catalogue:
+            symbol = item.get("symbol", "")
+            name = item.get("name", "")
+            if self._clean(symbol) in wanted:
+                return symbol
+            if self._clean(name) in wanted:
+                return symbol
+        return None
+
+    def _load_history(self, symbol):
+        data = self._get("/v1/candles", {
+            "venue": VENUE,
+            "symbol": symbol,
+            "tf": PERIOD,
+            "limit": 120
+        }).json()
+
+        rows = data.get("candles", [])
+        for row in rows:
+            self.store.add_candle(
+                symbol=symbol,
+                timestamp=row.get("time"),
+                open_price=row.get("open"),
+                high=row.get("high"),
+                low=row.get("low"),
+                close=row.get("close"),
+                volume=row.get("volume", 0),
+                period=PERIOD
+            )
+        self.candle_count += len(rows)
+
+    def _stream(self, symbols):
+        response = self._get(
+            "/v1/stream",
+            {"venue": VENUE, "symbol": ",".join(symbols)},
+            stream=True
         )
+        self.connected = True
+        self.error = None
 
-        if symbol is None or price is None:
-            return False
-
-        try:
-            symbol = str(symbol).strip().upper()
-            price = float(price)
-            ts = timestamp(
-                _first(data, ("timestamp", "time", "ts", "created_at"))
-            )
-
-            if not symbol or price <= 0:
-                return False
-
-            if self.store is None:
-                return False
-
-            saved = self.store.add_tick(
-                symbol,
-                price,
-                timestamp=ts,
-                period=60
-            )
-
-            if saved:
-                with self.lock:
-                    self.tick_count += 1
-                    self.last_tick = ts
-
-            return bool(saved)
-
-        except (TypeError, ValueError, KeyError) as exc:
-            self._log("Tick rejected: " + str(exc))
-            return False
-
-    def _parse_candle(self, data):
-        symbol = _first(
-            data,
-            ("symbol", "asset", "pair", "instrument", "ticker")
-        )
-
-        op = _first(data, ("open", "o"))
-        high = _first(data, ("high", "h"))
-        low = _first(data, ("low", "l"))
-        close = _first(data, ("close", "c"))
-
-        if symbol is None or None in (op, high, low, close):
-            return False
-
-        try:
-            ts = timestamp(
-                _first(data, ("timestamp", "time", "ts", "from"))
-            )
-
-            volume = _first(data, ("volume", "vol", "v")) or 0
-
-            saved = self.store.add_candle(
-                symbol=str(symbol).upper(),
-                timestamp=ts,
-                open_price=op,
-                high=high,
-                low=low,
-                close=close,
-                volume=volume,
-                period=60
-            )
-
-            if saved:
-                with self.lock:
-                    self.candle_count += 1
-
-            return bool(saved)
-
-        except (TypeError, ValueError, KeyError) as exc:
-            self._log("Candle rejected: " + str(exc))
-            return False
-
-    def _handle_event(self, payload):
-        if len(payload) < 2:
-            return
-
-        event_name = str(payload[0])
-        event_data = payload[1]
-
-        with self.lock:
-            self.event_count += 1
-
-        self._log("Socket.IO event: " + event_name)
-
-        if self.store is None:
-            return
-
-        saved_any = False
-
-        for item in self._walk_dicts(event_data):
-            # Prefer a complete OHLC record if one is present.
-            if self._parse_candle(item):
-                saved_any = True
-                continue
-
-            if self._parse_tick(item):
-                saved_any = True
-
-        if not saved_any:
-            self._log(
-                "Event received but no recognized symbol/price "
-                "or OHLC fields were found."
-            )
-
-    def _on_error(self, ws, error):
-        self._set_error(error)
-
-    def _on_close(self, ws, code, message):
-        with self.lock:
-            self.connected = False
-
-        self._log(
-            "WebSocket closed: "
-            + str(code)
-            + " "
-            + str(message)
-        )
-
-    def _worker(self):
-        delay = RECONNECT_DELAY
-
-        while not self.stop_event.is_set():
-            if websocket is None:
-                self._set_error(
-                    "Missing websocket-client. "
-                    "Install websocket-client==1.8.0"
-                )
-                break
-
-            try:
-                self._log("Connecting to MarketQX WebSocket...")
-
-                self.ws = websocket.WebSocketApp(
-                    self.url + "?EIO=3&transport=websocket",
-                    on_open=self._on_open,
-                    on_message=self._on_message,
-                    on_error=self._on_error,
-                    on_close=self._on_close
-                )
-
-                self.ws.run_forever(
-                    ping_interval=20,
-                    ping_timeout=10
-                )
-
-                if self.connected:
-                    delay = RECONNECT_DELAY
-
-            except Exception as exc:
-                self._set_error(exc)
-                log.exception("MarketQX worker exception")
-
+        event_name = ""
+        for line in response.iter_lines(decode_unicode=True):
             if self.stop_event.is_set():
                 break
+            if not line:
+                continue
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+            elif line.startswith("data:"):
+                try:
+                    data = json.loads(line[5:].strip())
+                except Exception:
+                    continue
 
-            self._log("Reconnect in %s seconds", delay)
-            self.stop_event.wait(delay)
-            delay = min(delay * 2, MAX_RECONNECT_DELAY)
+                if event_name == "tick":
+                    symbol = data.get("symbol")
+                    price = data.get("price")
+                    ts = data.get("time", time.time())
+                    if symbol and price and self.store:
+                        if self.store.add_tick(
+                            symbol, price, timestamp=ts, period=PERIOD
+                        ):
+                            self.tick_count += 1
+                            self.last_tick = ts
 
-        with self.lock:
+                elif event_name == "closed":
+                    log.warning("Some instruments are closed: %s", data)
+                elif event_name == "dropped":
+                    log.warning("Some instruments were dropped: %s", data)
+                elif event_name in ("replaced", "error"):
+                    log.warning("Stream event %s: %s", event_name, data)
+
+        self.connected = False
+
+    def _worker(self):
+        self.running = True
+        try:
+            if not KEY:
+                raise RuntimeError("OTCHARTS_API_KEY is missing")
+
+            catalogue = self._catalogue()
+
+            targets = [
+                ("AUDCHF", ["AUDCHF"]),
+                ("AUDCHF OTC", ["AUDCHF_otc", "AUDCHF-OTC"]),
+                ("USD/BDT OTC", ["USDBDT_otc", "USDBDT-OTC"])
+            ]
+
+            for name, aliases in targets:
+                symbol = self._find_symbol(catalogue, aliases)
+                if symbol:
+                    self.assets.append(symbol)
+                    log.info("Market found: %s -> %s", name, symbol)
+                else:
+                    log.warning(
+                        "Market not available in venue %s: %s",
+                        VENUE, name
+                    )
+
+            if not self.assets:
+                raise RuntimeError(
+                    f"No requested symbols found in OTCharts venue '{VENUE}'"
+                )
+
+            # Load history once. Never poll candles repeatedly.
+            for symbol in self.assets:
+                if self.store.get_candle_count(symbol) < 60:
+                    self._load_history(symbol)
+
+            # Free API has no live stream; the provider will return
+            # its plan/permission error. Do not fake a connection.
+            while not self.stop_event.is_set():
+                try:
+                    self._stream(self.assets)
+                except Exception as exc:
+                    self.connected = False
+                    self.error = str(exc)
+                    log.error("OTCharts stream: %s", self.error)
+                    if "402" in self.error or "403" in self.error:
+                        break
+                    self.stop_event.wait(20)
+
+        except Exception as exc:
+            self.error = str(exc)
+            self.connected = False
+            log.exception("OTCharts startup failed")
+        finally:
             self.running = False
             self.connected = False
 
     def start(self, store=None):
-        if self.running:
-            return True
-
         if store is not None:
             self.store = store
-
+        if self.running:
+            return True
         self.stop_event.clear()
-
-        with self.lock:
-            self.running = True
-            self.error = None
-
         self.thread = threading.Thread(
-            target=self._worker,
-            daemon=True,
-            name="MarketQX-Feed"
+            target=self._worker, daemon=True
         )
         self.thread.start()
         return True
 
     def stop(self):
         self.stop_event.set()
-
-        if self.ws:
-            try:
-                self.ws.close()
-            except Exception:
-                pass
-
-        with self.lock:
-            self.connected = False
-            self.running = False
-
-        return True
+        self.connected = False
+        self.running = False
 
     def get_status(self):
-        assets = []
-
-        if self.store is not None:
-            try:
-                assets = self.store.get_assets()
-            except Exception:
-                pass
-
-        with self.lock:
-            return {
-                "provider": "MarketQX",
-                "connected": self.connected,
-                "running": self.running,
-                "error": self.error,
-                "tick_count": self.tick_count,
-                "candle_count": self.candle_count,
-                "event_count": self.event_count,
-                "last_tick": self.last_tick,
-                "last_message": self.last_message,
-                "assets": assets,
-                "periods": self.periods
-            }
+        return {
+            "provider": "OTCharts",
+            "venue": VENUE,
+            "connected": self.connected,
+            "running": self.running,
+            "error": self.error,
+            "tick_count": self.tick_count,
+            "candle_count": self.candle_count,
+            "last_tick": self.last_tick,
+            "assets": self.assets
+        }
 
 
-if __name__ == "__main__":
-    from candle_store import CandleStore
+def timestamp(value=None):
+    if value is None:
+        return time.time()
+    value = float(value)
+    return value / 1000 if value > 10_000_000_000 else value
 
-    db = CandleStore()
-    client = MultiFeed(store=db)
-    client.start()
 
-    print("MarketQX feed monitor started")
-
-    try:
-        while True:
-            print(client.get_status())
-            time.sleep(10)
-    except KeyboardInterrupt:
-        client.stop()
-        db.close()
+def classify_source(symbol):
+    return "otc" if "OTC" in str(symbol).upper() else "live"
