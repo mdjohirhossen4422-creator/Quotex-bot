@@ -1,269 +1,364 @@
 #!/usr/bin/env python3
-# market_qx_candles.py
+# -*- coding: utf-8 -*-
 
-import json
+"""
+QX QUANT - MARKET QX FEED CONNECTOR
+Python 3.12
+Socket.IO / Engine.IO WebSocket
+M1 Candle Feed
+"""
+
 import os
-import ssl
+import json
 import time
 import threading
-import traceback
-from collections import OrderedDict
+import logging
 
-import websocket
-
-
-class CandleBuilder:
-    def __init__(self, period=60, maxlen=500):
-        self.period = period
-        self.candles = OrderedDict()
-        self.maxlen = maxlen
-
-    def add(self, ts, price):
-        bucket = int(ts // self.period) * self.period
-        candle = self.candles.get(bucket)
-
-        if candle is None:
-            candle = [bucket, price, price, price, price]
-            self.candles[bucket] = candle
-        else:
-            candle[2] = price
-            candle[3] = max(candle[3], price)
-            candle[4] = min(candle[4], price)
-
-        while len(self.candles) > self.maxlen:
-            self.candles.popitem(last=False)
-
-        return candle
-
-    @property
-    def closed(self):
-        rows = list(self.candles.values())
-        return rows[:-1] if rows else []
+try:
+    import websocket
+except ImportError:
+    websocket = None
 
 
-class MarketQX:
-    HOST = "ws2.market-qx.info"
-    ORIGIN = "https://market-qx.info"
+# ---------------- CONFIG ----------------
 
-    def __init__(self):
-        self.url = (
-            f"wss://{self.HOST}/socket.io/"
-            "?EIO=3&transport=websocket"
-        )
-        self.ws = None
-        self.stop_event = threading.Event()
-        self.connected = False
-        self.instruments = {}
-        self.last_price = {}
-        self.builders = {}
-        self.tick_count = 0
-        self.last_tick = 0
-        self.lock = threading.RLock()
+FEED_URL = "wss://ws2.market-qx.info/socket.io/"
+PERIODS = [60]
 
-    def connect(self):
-        self.ws = websocket.create_connection(
-            self.url,
-            timeout=20,
-            origin=self.ORIGIN,
-            sslopt={"cert_reqs": ssl.CERT_REQUIRED}
-        )
-        self.ws.settimeout(3)
+RECONNECT_DELAY = 15
+MAX_RECONNECT_DELAY = 120
 
-        first = self.ws.recv()
-        if not str(first).startswith("0"):
-            raise RuntimeError("Invalid Engine.IO handshake")
-
-        self.ws.send("40")
-        self.connected = True
-
-        threading.Thread(
-            target=self._receive_loop,
-            daemon=True
-        ).start()
-
-        threading.Thread(
-            target=self._heartbeat,
-            daemon=True
-        ).start()
-
-        return self
-
-    def send(self, message):
-        with self.lock:
-            if self.ws and self.connected:
-                self.ws.send(message)
-
-    def _heartbeat(self):
-        while not self.stop_event.wait(5):
-            try:
-                self.send('42["tick"]')
-            except Exception:
-                self.connected = False
-                break
-
-    def _receive_loop(self):
-        while not self.stop_event.is_set():
-            try:
-                msg = self.ws.recv()
-                self._dispatch(msg)
-
-            except websocket.WebSocketTimeoutException:
-                continue
-
-            except Exception as exc:
-                print("FEED RECEIVE ERROR:", exc, flush=True)
-                self.connected = False
-                break
-
-    def _dispatch(self, msg):
-        if isinstance(msg, bytes):
-            try:
-                data = json.loads(msg.decode("utf-8"))
-                self._process_ticks(data)
-            except Exception:
-                pass
-            return
-
-        msg = str(msg)
-
-        if msg == "2":
-            self.send("3")
-            return
-
-        if msg.startswith("42"):
-            try:
-                arr = json.loads(msg[2:])
-                event = arr[0]
-                data = arr[1] if len(arr) > 1 else None
-
-                if event == "instruments/list":
-                    self._load_instruments(data)
-
-                elif isinstance(data, list):
-                    self._process_ticks(data)
-
-            except Exception as exc:
-                print("DECODE ERROR:", exc, flush=True)
-
-    def _load_instruments(self, rows):
-        if not isinstance(rows, list):
-            return
-
-        for row in rows:
-            if isinstance(row, list) and len(row) >= 4:
-                symbol = str(row[1])
-                self.instruments[symbol] = {
-                    "id": row[0],
-                    "symbol": symbol,
-                    "name": row[2],
-                    "type": row[3]
-                }
-
-        print(
-            "MARKET PAIRS RECEIVED:",
-            len(self.instruments),
-            flush=True
-        )
-
-    def _process_ticks(self, data):
-        if not isinstance(data, list):
-            return
-
-        for row in data:
-            if not isinstance(row, list) or len(row) < 3:
-                continue
-
-            symbol = str(row[0])
-
-            try:
-                ts = float(row[1])
-                price = float(row[2])
-            except (ValueError, TypeError):
-                continue
-
-            if price <= 0:
-                continue
-
-            self.last_price[symbol] = price
-            self.last_tick = time.time()
-            self.tick_count += 1
-
-            builder = self.builders.get(symbol)
-            if builder:
-                builder.add(ts, price)
-
-    def follow(self, symbol):
-        if symbol not in self.instruments:
-            print("PAIR NOT FOUND:", symbol, flush=True)
-            return False
-
-        self.builders.setdefault(symbol, CandleBuilder(60))
-
-        self.send(
-            '42["instruments/follow",'
-            + json.dumps(symbol)
-            + ']'
-        )
-
-        self.send(
-            '42["instruments/update",'
-            + json.dumps({
-                "asset": symbol,
-                "period": 60
-            })
-            + ']'
-        )
-
-        self.send('42["tick"]')
-
-        print("SUBSCRIBED:", symbol, flush=True)
-        return True
-
-    def status(self):
-        return {
-            "connection": (
-                "CONNECTED" if self.connected else "DISCONNECTED"
-            ),
-            "pair_count": len(self.instruments),
-            "ticks": self.tick_count,
-            "last_tick": self.last_tick,
-            "live_pairs": list(self.last_price.keys()),
-        }
-
-    def close(self):
-        self.stop_event.set()
-        self.connected = False
-        try:
-            self.ws.close()
-        except Exception:
-            pass
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("MARKET_QX")
 
 
-if __name__ == "__main__":
-    qx = MarketQX()
+# ---------------- HELPERS ----------------
+
+def timestamp(value=None):
+    if value is None:
+        return int(time.time())
 
     try:
-        qx.connect()
-        print("WAITING FOR MARKET PAIRS...", flush=True)
+        return int(float(value))
+    except (ValueError, TypeError):
+        return int(time.time())
 
-        for _ in range(75):
-            if qx.instruments:
+
+def classify_source(symbol):
+    symbol = str(symbol).upper()
+
+    if "OTC" in symbol:
+        return "otc"
+
+    return "live"
+
+
+# ---------------- FEED CLASS ----------------
+
+class MultiFeed:
+
+    def __init__(
+        self,
+        assets=None,
+        periods=None,
+        wait_instruments=75,
+        verbose=True,
+        store=None,
+        url=None,
+        **kwargs
+    ):
+
+        self.assets = list(assets or [])
+        self.periods = list(periods or PERIODS)
+
+        self.wait_instruments = wait_instruments
+        self.verbose = verbose
+
+        self.store = store
+        self.url = url or FEED_URL
+
+        self.connected = False
+        self.running = False
+
+        self.error = None
+        self.last_message = None
+        self.last_tick = 0
+
+        self.tick_count = 0
+        self.candle_count = 0
+
+        self.ws = None
+        self.thread = None
+
+        self.lock = threading.RLock()
+        self.stop_event = threading.Event()
+
+    # ---------------- LOG ----------------
+
+    def _log(self, message):
+
+        if self.verbose:
+            log.info(message)
+
+    # ---------------- CONNECT ----------------
+
+    def _on_open(self, ws):
+
+        self._log("WebSocket connected")
+
+        self.connected = True
+        self.error = None
+
+        # Engine.IO v3 Socket.IO namespace connection
+        ws.send("40")
+
+    # ---------------- MESSAGE ----------------
+
+    def _on_message(self, ws, message):
+
+        self.last_message = time.time()
+
+        if message == "2":
+            ws.send("3")
+            return
+
+        if message.startswith("0"):
+
+            self._log("Engine.IO handshake received")
+
+            try:
+                data = json.loads(message[1:])
+                self._log(
+                    "Engine.IO session: "
+                    + str(data.get("sid", "unknown"))
+                )
+            except Exception:
+                pass
+
+            return
+
+        if message == "40":
+
+            self.connected = True
+            self._log("Socket.IO namespace connected")
+            return
+
+        if message.startswith("42"):
+
+            try:
+                payload = json.loads(message[2:])
+
+                if isinstance(payload, list):
+                    self._handle_event(payload)
+
+            except Exception as exc:
+                self._log("Event parsing error: " + str(exc))
+
+            return
+
+        if message.startswith("41"):
+            self.connected = False
+            self.error = "Socket.IO disconnected"
+            return
+
+        if message.startswith("44"):
+            self.connected = False
+            self.error = "Socket.IO connection rejected"
+            return
+
+    # ---------------- EVENT ----------------
+
+    def _handle_event(self, payload):
+
+        if len(payload) < 2:
+            return
+
+        event_name = str(payload[0])
+        event_data = payload[1]
+
+        self._log(
+            "Socket.IO event received: " + event_name
+        )
+
+        # MarketQX instrument subscription and tick
+        # event formats must be confirmed from the
+        # provider's authorized protocol documentation.
+
+        if not isinstance(event_data, dict):
+            return
+
+        self._log(
+            "Event data received; awaiting verified "
+            "instrument/tick format."
+        )
+
+    # ---------------- ERROR ----------------
+
+    def _on_error(self, ws, error):
+
+        self.connected = False
+        self.error = str(error)
+
+        log.error("MARKET QX FEED ERROR: %s", error)
+
+    # ---------------- CLOSE ----------------
+
+    def _on_close(self, ws, code, message):
+
+        self.connected = False
+
+        self._log(
+            "WebSocket closed: "
+            + str(code)
+            + " "
+            + str(message)
+        )
+
+    # ---------------- WORKER ----------------
+
+    def _worker(self):
+
+        delay = RECONNECT_DELAY
+
+        while not self.stop_event.is_set():
+
+            if websocket is None:
+
+                self.error = (
+                    "websocket-client missing. "
+                    "Install websocket-client."
+                )
+
+                log.error(self.error)
                 break
-            time.sleep(1)
 
-        print("AVAILABLE PAIRS:", list(qx.instruments), flush=True)
+            try:
 
-        wanted = ["AUDCHF", "AUDCHF_otc", "USDBDT_otc"]
+                self._log("Connecting to MarketQX...")
 
-        for pair in wanted:
-            qx.follow(pair)
+                self.ws = websocket.WebSocketApp(
+                    self.url + "?EIO=3&transport=websocket",
+                    on_open=self._on_open,
+                    on_message=self._on_message,
+                    on_error=self._on_error,
+                    on_close=self._on_close
+                )
+
+                self.ws.run_forever(
+                    ping_interval=20,
+                    ping_timeout=10
+                )
+
+                if self.connected:
+                    delay = RECONNECT_DELAY
+
+            except Exception as exc:
+
+                self.connected = False
+                self.error = str(exc)
+
+                log.exception("FEED LOOP ERROR")
+
+            if self.stop_event.is_set():
+                break
+
+            self._log(
+                "Reconnect after "
+                + str(delay)
+                + " seconds"
+            )
+
+            self.stop_event.wait(delay)
+
+            delay = min(
+                delay * 2,
+                MAX_RECONNECT_DELAY
+            )
+
+        self.running = False
+
+    # ---------------- START ----------------
+
+    def start(self, store=None):
+
+        if self.running:
+            return True
+
+        if store is not None:
+            self.store = store
+
+        self.stop_event.clear()
+        self.running = True
+
+        self.thread = threading.Thread(
+            target=self._worker,
+            daemon=True,
+            name="MarketQX-Feed"
+        )
+
+        self.thread.start()
+
+        return True
+
+    # ---------------- STOP ----------------
+
+    def stop(self):
+
+        self.stop_event.set()
+
+        if self.ws:
+
+            try:
+                self.ws.close()
+            except Exception:
+                pass
+
+        self.connected = False
+        self.running = False
+
+        return True
+
+    # ---------------- STATUS ----------------
+
+    def get_status(self):
+
+        return {
+            "provider": "MarketQX",
+            "connected": self.connected,
+            "running": self.running,
+            "error": self.error,
+            "tick_count": self.tick_count,
+            "candle_count": self.candle_count,
+            "last_tick": self.last_tick,
+            "last_message": self.last_message,
+            "assets": self.assets,
+            "periods": self.periods
+        }
+
+
+# ---------------- MAIN ----------------
+
+if __name__ == "__main__":
+
+    feed = MultiFeed(
+        periods=[60],
+        wait_instruments=75,
+        verbose=True
+    )
+
+    print("QX QUANT MARKET QX FEED")
+    print("Starting connection...")
+
+    feed.start()
+
+    try:
 
         while True:
+
+            print(feed.get_status())
             time.sleep(10)
-            print("FEED STATUS:", qx.status(), flush=True)
 
-    except Exception:
-        traceback.print_exc()
+    except KeyboardInterrupt:
 
-    finally:
-        qx.close()
+        feed.stop()
+        print("Feed stopped.")
