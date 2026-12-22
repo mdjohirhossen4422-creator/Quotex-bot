@@ -4,347 +4,369 @@
 import os
 import time
 import sqlite3
-import logging
 import threading
+import logging
 
-from market_qx_candles import MarketQX
-
-log = logging.getLogger("CandleStore")
-
-DB_PATH = os.getenv("CANDLE_DB", "data/candles.db")
+log = logging.getLogger("CANDLE-STORE")
 
 
 class CandleStore:
-    def __init__(self, path=None):
-        self.path = path or DB_PATH
-        folder = os.path.dirname(self.path)
-        if folder:
-            os.makedirs(folder, exist_ok=True)
+    def __init__(self, db_path=None):
+        self.db_path = db_path or os.getenv(
+            "CANDLE_DB", "data/candles.db"
+        )
+
+        os.makedirs(
+            os.path.dirname(self.db_path) or ".",
+            exist_ok=True
+        )
 
         self.lock = threading.RLock()
-        self.db_lock = threading.RLock()
-        self.current = {}
-        self.asset_names = set()
-        self.init_db()
+        self.live_ticks = {}
+        self.tick_count = 0
 
-    def connect_db(self):
+        self._init_db()
+        log.info("CANDLE DATABASE READY: %s", self.db_path)
+
+    def _connect(self):
         con = sqlite3.connect(
-            self.path, timeout=30,
-            check_same_thread=False
+            self.db_path,
+            timeout=20
         )
-        con.execute("PRAGMA busy_timeout=30000")
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA busy_timeout=20000")
         return con
 
-    def init_db(self):
-        with self.db_lock, self.connect_db() as con:
-            con.execute("PRAGMA journal_mode=WAL")
+    def _init_db(self):
+        with self._connect() as con:
             con.execute("""
-                CREATE TABLE IF NOT EXISTS candles(
-                    pair TEXT NOT NULL,
+                CREATE TABLE IF NOT EXISTS candles (
+                    symbol TEXT NOT NULL,
                     period INTEGER NOT NULL,
-                    ts INTEGER NOT NULL,
+                    timestamp INTEGER NOT NULL,
                     open REAL NOT NULL,
+                    close REAL NOT NULL,
                     high REAL NOT NULL,
                     low REAL NOT NULL,
-                    close REAL NOT NULL,
-                    volume REAL DEFAULT 0,
-                    PRIMARY KEY(pair,period,ts)
+                    PRIMARY KEY(symbol, period, timestamp)
                 )
-            """)
-            con.execute("""
-                CREATE TABLE IF NOT EXISTS feed_stats(
-                    id INTEGER PRIMARY KEY,
-                    ticks INTEGER DEFAULT 0
-                )
-            """)
-            con.execute("""
-                INSERT OR IGNORE INTO feed_stats(id,ticks)
-                VALUES(1,0)
             """)
 
-    def set_assets(self, assets):
+            con.execute("""
+                CREATE INDEX IF NOT EXISTS idx_candles_symbol
+                ON candles(symbol, period, timestamp)
+            """)
+
+    def add_tick(self, symbol, timestamp, price, period=60):
+        symbol = str(symbol)
+        timestamp = float(timestamp)
+        price = float(price)
+
+        if price <= 0:
+            return False
+
+        bucket = int(timestamp // period) * period
+
         with self.lock:
-            self.asset_names = {
-                str(x) for x in assets if x
+            self.live_ticks[symbol] = {
+                "timestamp": timestamp,
+                "price": price
             }
+            self.tick_count += 1
 
-    def assets(self):
-        with self.lock:
-            return sorted(self.asset_names)
+            with self._connect() as con:
+                row = con.execute("""
+                    SELECT open, close, high, low
+                    FROM candles
+                    WHERE symbol=? AND period=? AND timestamp=?
+                """, (symbol, period, bucket)).fetchone()
 
-    def add_candle(self, pair, period, candle):
-        try:
-            ts, op, high, low, close = map(
-                float, candle[:5]
-            )
+                if row:
+                    opening = row[0]
+                    high = max(row[2], price)
+                    low = min(row[3], price)
+                else:
+                    opening = price
+                    high = price
+                    low = price
 
-            if min(op, high, low, close) <= 0:
-                return False
-            if high < max(op, close, low):
-                return False
-            if low > min(op, close, high):
-                return False
-
-            with self.db_lock, self.connect_db() as con:
                 con.execute("""
                     INSERT OR REPLACE INTO candles
-                    (pair,period,ts,open,high,low,close,volume)
-                    VALUES(?,?,?,?,?,?,?,?)
+                    (symbol, period, timestamp, open, close, high, low)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                 """, (
-                    str(pair), int(period), int(ts),
-                    op, high, low, close, 0
+                    symbol, period, bucket,
+                    opening, price, high, low
                 ))
-            return True
-        except Exception:
-            log.exception("Candle save failed")
-            return False
 
-    def add_tick(self, pair, price, stamp, period=60):
-        try:
-            pair = str(pair)
-            price = float(price)
-            stamp = float(stamp)
-            period = int(period)
-
-            if price <= 0 or stamp <= 0 or period <= 0:
-                return False
-            if stamp > 100000000000:
-                stamp /= 1000
-
-            bucket = int(stamp // period) * period
-            key = (pair, period)
-
-            with self.lock:
-                current = self.current.get(key)
-
-                if current is None:
-                    self.current[key] = [
-                        bucket, price, price, price, price
-                    ]
-                elif bucket < current[0]:
-                    return False
-                elif bucket == current[0]:
-                    current[2] = price
-                    current[3] = max(current[3], price)
-                    current[4] = min(current[4], price)
-                else:
-                    self.add_candle(pair, period, current)
-                    self.current[key] = [
-                        bucket, price, price, price, price
-                    ]
-
-            with self.db_lock, self.connect_db() as con:
                 con.execute("""
-                    UPDATE feed_stats
-                    SET ticks=ticks+1 WHERE id=1
-                """)
-            return True
+                    DELETE FROM candles
+                    WHERE symbol=? AND period=? AND timestamp NOT IN (
+                        SELECT timestamp FROM candles
+                        WHERE symbol=? AND period=?
+                        ORDER BY timestamp DESC LIMIT 1000
+                    )
+                """, (symbol, period, symbol, period))
 
-        except Exception:
-            log.exception("Tick processing failed")
+        return True
+
+    def save_candle(self, symbol, candle, period=60):
+        if isinstance(candle, dict):
+            ts = candle.get("timestamp", candle.get("time"))
+            opening = candle.get("open")
+            close = candle.get("close")
+            high = candle.get("high")
+            low = candle.get("low")
+        else:
+            if len(candle) < 5:
+                return False
+
+            ts, opening, close, high, low = candle[:5]
+
+        if None in (ts, opening, close, high, low):
             return False
 
-    def get_candles(
-        self, pair, period=60, limit=300,
-        completed_only=True
-    ):
-        try:
-            with self.db_lock, self.connect_db() as con:
-                rows = con.execute("""
-                    SELECT ts,open,high,low,close,volume
-                    FROM candles
-                    WHERE pair=? AND period=?
-                    ORDER BY ts DESC LIMIT ?
-                """, (
-                    str(pair), int(period),
-                    max(1, int(limit))
-                )).fetchall()
+        ts = int(float(ts) // period * period)
 
-            rows = list(reversed(rows))
-
-            if not completed_only:
-                current = self.current_candle(pair, period)
-                if current:
-                    rows.append(tuple(current))
-
-            return rows
-        except Exception:
-            log.exception("Candle read failed")
-            return []
-
-    def current_candle(self, pair, period=60):
         with self.lock:
-            item = self.current.get((
-                str(pair), int(period)
-            ))
-            return tuple(item) if item else None
+            with self._connect() as con:
+                con.execute("""
+                    INSERT OR REPLACE INTO candles
+                    (symbol, period, timestamp, open, close, high, low)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    str(symbol), period, ts,
+                    float(opening), float(close),
+                    float(high), float(low)
+                ))
 
-    def count(self):
-        with self.db_lock, self.connect_db() as con:
-            return con.execute(
+        return True
+
+    def get_candles(self, symbol, period=60, limit=100):
+        with self._connect() as con:
+            rows = con.execute("""
+                SELECT timestamp, open, close, high, low
+                FROM candles
+                WHERE symbol=? AND period=?
+                ORDER BY timestamp DESC
+                LIMIT ?
+            """, (str(symbol), period, int(limit))).fetchall()
+
+        return list(reversed(rows))
+
+    def get_assets(self):
+        with self._connect() as con:
+            rows = con.execute("""
+                SELECT DISTINCT symbol FROM candles
+                ORDER BY symbol
+            """).fetchall()
+
+        return [r[0] for r in rows]
+
+    def get_tick(self, symbol):
+        with self.lock:
+            return self.live_ticks.get(str(symbol))
+
+    def get_stats(self):
+        with self._connect() as con:
+            candle_count = con.execute(
                 "SELECT COUNT(*) FROM candles"
             ).fetchone()[0]
 
-    def total_ticks(self):
-        with self.db_lock, self.connect_db() as con:
-            row = con.execute(
-                "SELECT ticks FROM feed_stats WHERE id=1"
-            ).fetchone()
-            return row[0] if row else 0
+            pair_count = con.execute(
+                "SELECT COUNT(DISTINCT symbol) FROM candles"
+            ).fetchone()[0]
+
+        return {
+            "ticks": self.tick_count,
+            "candles": candle_count,
+            "pairs": pair_count
+        }
+
+    def clear(self):
+        with self._connect() as con:
+            con.execute("DELETE FROM candles")
+
+        with self.lock:
+            self.live_ticks.clear()
+            self.tick_count = 0
 
 
 class MultiFeed:
-    def __init__(self, assets=None, periods=None, **kwargs):
-        self.requested = list(assets or [])
-        self.periods = list(periods or [60])
+    """
+    Adapter for market_qx_candles.MarketQX.
+
+    Requires a real MarketQX WebSocket implementation.
+    Does not generate simulated market prices.
+    """
+
+    def __init__(
+        self,
+        assets=None,
+        periods=None,
+        wait_instruments=75,
+        verbose=True,
+        store=None,
+        **kwargs
+    ):
+        self.assets = assets or []
+        self.periods = periods or [60]
+        self.wait_instruments = wait_instruments
+        self.verbose = verbose
+        self.store = store or CandleStore()
+
+        self.client = None
+        self.connected = False
+        self.error = None
+        self.stop_event = threading.Event()
+        self.worker = None
+        self.subscribed = set()
+        self.last_saved = {}
+
+    def connect(self, **kwargs):
+        from market_qx_candles import MarketQX
+
+        self.error = None
         self.client = MarketQX()
 
-        self.store = None
-        self.running = False
-        self.connected = False
-        self.last_error = None
-        self.ticks_received = 0
-        self.symbols = []
-        self.matched = {}
-        self.thread = None
-        self.stop_event = threading.Event()
-        self.lock = threading.RLock()
-        self.last_tick = {}
+        log.info("CONNECTING TO MARKETQX")
 
-    @staticmethod
-    def normalize(value):
-        return "".join(
-            c for c in str(value).upper()
-            if c.isalnum()
+        self.client.connect()
+
+        deadline = time.time() + self.wait_instruments
+
+        while time.time() < deadline:
+            if self.client.instruments:
+                break
+            if not self.client.connected:
+                raise ConnectionError(
+                    "MarketQX WebSocket disconnected during discovery"
+                )
+            time.sleep(1)
+
+        if not self.client.instruments:
+            raise TimeoutError(
+                "No instruments received from MarketQX"
+            )
+
+        log.info(
+            "INSTRUMENTS RECEIVED: %s",
+            list(self.client.instruments.keys())
         )
 
-    def _match_symbols(self, available):
-        found = {}
-        for wanted in self.requested:
-            target = self.normalize(wanted)
-            match = next(
-                (
-                    symbol for symbol in available
-                    if self.normalize(symbol) == target
-                ),
-                None
+        self.connected = True
+
+        self.worker = threading.Thread(
+            target=self._poll,
+            daemon=True
+        )
+        self.worker.start()
+
+        return self
+
+    def get_assets(self):
+        if not self.client:
+            return []
+
+        return list(self.client.instruments.keys())
+
+    def follow(self, symbol):
+        if not self.client:
+            raise ConnectionError("Feed not connected")
+
+        symbol = str(symbol)
+
+        if symbol not in self.client.instruments:
+            raise ValueError(
+                "Instrument not found: " + symbol
             )
-            if match:
-                found[wanted] = match
-        return found
 
-    def _on_tick(self, symbol, stamp, price):
-        if not self.store:
-            return
-
-        try:
-            ok = self.store.add_tick(
-                symbol, price, stamp, 60
-            )
-            if ok:
-                with self.lock:
-                    self.ticks_received += 1
-                    self.last_tick[symbol] = time.time()
-        except Exception:
-            log.exception("Tick callback failed")
-
-    def start(self, store):
-        self.store = store
-        if self.running:
+        if symbol in self.subscribed:
             return True
 
-        self.stop_event.clear()
-        self.running = True
-        self.thread = threading.Thread(
-            target=self._loop,
-            daemon=True,
-            name="QXLiveFeed"
-        )
-        self.thread.start()
-        return True
+        result = self.client.follow(symbol)
 
-    def _loop(self):
-        while self.running and not self.stop_event.is_set():
+        self.subscribed.add(symbol)
+
+        log.info("SUBSCRIBED TO %s", symbol)
+
+        return result if result is not None else True
+
+    def _poll(self):
+        while not self.stop_event.wait(0.25):
             try:
-                if not self.client.connect(wait_instruments=30):
-                    raise RuntimeError(
-                        self.client.last_error or
-                        "WebSocket connection failed"
+                if not self.client or not self.client.connected:
+                    self.connected = False
+                    raise ConnectionError(
+                        "MarketQX WebSocket is disconnected"
                     )
 
-                available = self.client.symbols()
-                self.symbols = available
-                self.matched = self._match_symbols(available)
-                self.store.set_assets(available)
+                for symbol, builder in self.client.builders.items():
+                    # Save the actual candles produced by the
+                    # MarketQX client's received ticks.
+                    candles = list(builder.candles.values())
 
-                self.client.on_tick(self._on_tick)
+                    for candle in candles:
+                        if len(candle) < 5:
+                            continue
 
-                for wanted, actual in self.matched.items():
-                    if not self.client.follow(actual, 60):
-                        log.warning(
-                            "Could not subscribe: %s", actual
-                        )
+                        key = (symbol, int(candle[0]))
 
-                missing = [
-                    x for x in self.requested
-                    if x not in self.matched
-                ]
-                if missing:
-                    self.last_error = (
-                        "Instrument not found: " +
-                        ", ".join(missing)
-                    )
-                else:
-                    self.last_error = None
+                        values = tuple(candle[:5])
+
+                        if self.last_saved.get(key) != values:
+                            self.store.save_candle(
+                                symbol,
+                                values,
+                                period=60
+                            )
+                            self.last_saved[key] = values
 
                 self.connected = True
-
-                while (
-                    self.running
-                    and not self.stop_event.wait(2)
-                    and self.client.connected
-                ):
-                    pass
-
-                if not self.stop_event.is_set():
-                    self.last_error = (
-                        self.client.last_error or
-                        "Feed disconnected; reconnecting"
-                    )
+                self.error = None
 
             except Exception as exc:
+                self.error = str(exc)
                 self.connected = False
-                self.last_error = str(exc)[:250]
-                log.exception("Feed loop error")
+                log.exception("FEED POLL ERROR")
 
-            finally:
-                self.connected = False
-                self.client.close()
-
-            if not self.stop_event.is_set():
-                self.stop_event.wait(5)
+                if self.stop_event.wait(5):
+                    break
 
     def status(self):
-        now = time.time()
-        with self.lock:
-            fresh = {
-                symbol: int(stamp)
-                for symbol, stamp in self.last_tick.items()
-                if now - stamp < 90
-            }
+        stats = self.store.get_stats()
+
+        live_ticks = (
+            self.client.tick_count
+            if self.client else 0
+        )
 
         return {
-            "connected": bool(fresh),
-            "ticks_received": self.ticks_received,
-            "symbols": self.symbols,
-            "matched": dict(self.matched),
-            "last_tick": fresh,
-            "last_error": self.last_error,
-            "provider": "Quotex public WebSocket",
-            "market_type": "Live ticks; OTC availability unverified"
+            "connected": bool(
+                self.connected
+                and self.client
+                and self.client.connected
+            ),
+            "connection": (
+                "CONNECTED" if self.connected
+                else "DISCONNECTED"
+            ),
+            "pair_count": len(self.get_assets()),
+            "ticks": live_ticks,
+            "candles": stats["candles"],
+            "closed_candles": stats["candles"],
+            "subscribed": list(self.subscribed),
+            "error": self.error
         }
 
-    def stop(self):
-        self.running = False
+    def close(self):
         self.stop_event.set()
-        self.client.close()
+        self.connected = False
+
+        if self.client:
+            try:
+                self.client.close()
+            except Exception:
+                log.exception("WEBSOCKET CLOSE ERROR")
+
+        log.info("FEED CLOSED")
