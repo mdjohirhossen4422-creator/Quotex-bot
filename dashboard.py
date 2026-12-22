@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-
 import os
 import time
 import threading
@@ -11,276 +9,133 @@ from candle_store import CandleStore
 from market_qx_candles import MultiFeed
 import scan
 
-# ---------------- CONFIG ----------------
-
 PORT = int(os.getenv("PORT", "10000"))
 DB_PATH = os.getenv("CANDLE_DB", "data/candles.db")
 PERIOD = 60
-SCAN_INTERVAL = 5
-
-MARKETS = [
-    {
-        "name": "AUDCHF",
-        "aliases": ["AUDCHF", "AUD/CHF"],
-    },
-    {
-        "name": "AUDCHF OTC",
-        "aliases": ["AUDCHFOTC", "AUDCHF_OTC", "AUD/CHF OTC"],
-    },
-    {
-        "name": "USD/BDT OTC",
-        "aliases": ["USDBDTOTC", "USDBDT_OTC", "USD/BDT OTC"],
-    },
-]
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s"
 )
+log = logging.getLogger("QX_DASHBOARD")
 
 app = Flask(__name__)
-
-os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
-
 store = CandleStore(DB_PATH)
-feed = MultiFeed()
+feed = MultiFeed(store=store)
 
-lock = threading.RLock()
-
-state = {
-    "connection": "STARTING",
-    "feed_error": None,
-    "last_update": None,
-    "markets": {},
-    "ticks": 0,
-    "candles": 0,
-    "assets": [],
+MARKETS = {
+    "AUDCHF": ["AUDCHF"],
+    "AUDCHF OTC": ["AUDCHF_otc", "AUDCHF-OTC"],
+    "USD/BDT OTC": ["USDBDT_otc", "USDBDT-OTC"]
 }
 
-for market in MARKETS:
-    state["markets"][market["name"]] = {
+lock = threading.RLock()
+cache_times = {}
+state = {
+    "connection": "STARTING",
+    "provider": "OTCharts",
+    "venue": os.getenv("OTCHARTS_VENUE", "quotex"),
+    "feed_error": None,
+    "ticks": 0,
+    "candles": 0,
+    "last_update": None,
+    "markets": {}
+}
+
+for name in MARKETS:
+    state["markets"][name] = {
         "signal": "WAIT",
+        "status": "WAIT",
         "confidence": 0,
         "candles": 0,
-        "reason": "Waiting for live candles",
+        "reason": "Waiting for market data"
     }
 
 
-# ---------------- HELPERS ----------------
-
-def clean_symbol(value):
-    return "".join(
-        ch for ch in str(value).upper()
-        if ch.isalnum()
-    )
+def clean(value):
+    return "".join(c for c in str(value).upper() if c.isalnum())
 
 
-def find_asset(assets, aliases):
-    wanted = {clean_symbol(x) for x in aliases}
-
+def find_symbol(assets, aliases):
+    wanted = {clean(x) for x in aliases}
     for asset in assets:
-        if clean_symbol(asset) in wanted:
+        if clean(asset) in wanted:
             return asset
-
     return None
 
 
-def get_candle_rows(symbol):
-    try:
-        candles = store.get_candles(
-            symbol,
-            limit=120,
-            period=PERIOD
-        )
-    except TypeError:
-        try:
-            candles = store.get_candles(
-                symbol,
-                limit=120
-            )
-        except Exception:
-            logging.exception("Candle read failed: %s", symbol)
-            return []
-    except Exception:
-        logging.exception("Candle read failed: %s", symbol)
-        return []
-
-    rows = []
-
-    for candle in candles or []:
-        try:
-            if isinstance(candle, dict):
-                timestamp = candle.get(
-                    "timestamp",
-                    candle.get("time", candle.get("ts", 0))
-                )
-                open_price = candle.get("open", candle.get("o"))
-                high = candle.get("high", candle.get("h"))
-                low = candle.get("low", candle.get("l"))
-                close = candle.get("close", candle.get("c"))
-            else:
-                timestamp, open_price, high, low, close = candle[:5]
-
-            if None in (open_price, high, low, close):
-                continue
-
-            rows.append([
-                timestamp,
-                float(open_price),
-                float(high),
-                float(low),
-                float(close),
-            ])
-        except (ValueError, TypeError, IndexError):
-            continue
-
-    return rows
-
-
-def analyze_market(symbol):
-    rows = get_candle_rows(symbol)
-
-    if len(rows) < 60:
-        return {
-            "signal": "WAIT",
-            "confidence": 0,
-            "candles": len(rows),
-            "reason": f"Need 60 candles; received {len(rows)}",
-        }
-
-    try:
-        result = scan.analyze(rows)
-
-        if isinstance(result, str):
-            signal = result.upper()
-            confidence = 0
-            reason = "Scan engine result"
-        elif isinstance(result, dict):
-            signal = str(
-                result.get("signal", result.get("direction",
-                result.get("type", "WAIT")))
-            ).upper()
-
-            confidence = result.get(
-                "confidence",
-                result.get("score", 0)
-            )
-
-            reason = result.get(
-                "reason",
-                result.get("message", "Technical analysis")
-            )
-        else:
-            signal = "WAIT"
-            confidence = 0
-            reason = "Unknown scan result"
-
-        if "UP" in signal or "CALL" in signal:
-            signal = "UP"
-        elif "DOWN" in signal or "PUT" in signal:
-            signal = "DOWN"
-        else:
-            signal = "WAIT"
-
-        try:
-            confidence = float(confidence)
-            if confidence <= 1:
-                confidence *= 100
-        except (ValueError, TypeError):
-            confidence = 0
-
-        return {
-            "signal": signal,
-            "confidence": round(min(100, max(0, confidence)), 1),
-            "candles": len(rows),
-            "reason": str(reason),
-        }
-
-    except Exception as exc:
-        logging.exception("Analysis failed for %s", symbol)
-        return {
-            "signal": "WAIT",
-            "confidence": 0,
-            "candles": len(rows),
-            "reason": "Analysis error: " + str(exc)[:120],
-        }
-
-
-# ---------------- FEED ----------------
-
-def start_feed():
-    try:
-        logging.info("Starting MarketQX feed...")
-        feed.start(store=store)
-        logging.info("MarketQX feed start requested")
-    except Exception as exc:
-        logging.exception("Feed start failed")
-        with lock:
-            state["connection"] = "ERROR"
-            state["feed_error"] = str(exc)
-
-
-def feed_monitor():
+def market_worker():
     while True:
         try:
             status = feed.get_status()
+            assets = store.get_assets()
 
             with lock:
                 state["connection"] = (
-                    "CONNECTED"
-                    if status.get("connected")
+                    "CONNECTED" if status["connected"]
                     else "DISCONNECTED"
                 )
-
                 state["feed_error"] = status.get("error")
-
+                state["provider"] = status.get("provider")
+                state["venue"] = status.get("venue")
                 state["ticks"] = store.get_tick_count()
                 state["candles"] = store.get_candle_count()
-                state["assets"] = store.get_assets()
 
-        except Exception as exc:
-            logging.exception("Feed monitor error")
-            with lock:
-                state["connection"] = "ERROR"
-                state["feed_error"] = str(exc)
-
-        time.sleep(5)
-
-
-def generate_signals():
-    while True:
-        try:
-            assets = store.get_assets() or []
-
-            for market in MARKETS:
-                symbol = find_asset(
-                    assets,
-                    market["aliases"]
-                )
+            for market, aliases in MARKETS.items():
+                symbol = find_symbol(assets, aliases)
 
                 if not symbol:
                     result = {
                         "signal": "WAIT",
+                        "status": "WAIT",
                         "confidence": 0,
                         "candles": 0,
-                        "reason": "Exact market symbol not found in feed",
+                        "reason": (
+                            "Market not found in selected OTCharts venue"
+                        )
+                    }
+                    with lock:
+                        state["markets"][market] = result
+                    continue
+
+                rows = store.get_candles(
+                    symbol,
+                    limit=120,
+                    period=PERIOD,
+                    completed_only=True
+                )
+
+                if not rows:
+                    result = {
+                        "signal": "WAIT",
+                        "status": "WAIT",
+                        "confidence": 0,
+                        "candles": 0,
+                        "reason": "No candle data received"
                     }
                 else:
-                    result = analyze_market(symbol)
+                    candle_id = rows[-1]["timestamp"]
+
+                    # Avoid calling all four AI APIs every five seconds.
+                    if cache_times.get(market) != candle_id:
+                        result = scan.analyze(rows, use_ai=True)
+                        cache_times[market] = candle_id
+                        result["symbol"] = symbol
+                    else:
+                        with lock:
+                            result = state["markets"].get(market, {})
 
                 with lock:
-                    state["markets"][market["name"]] = result
+                    state["markets"][market] = result
 
             with lock:
                 state["last_update"] = int(time.time())
 
         except Exception:
-            logging.exception("Signal generation error")
+            log.exception("Dashboard scan loop error")
 
-        time.sleep(SCAN_INTERVAL)
+        time.sleep(5)
 
-
-# ---------------- API ----------------
 
 @app.route("/")
 def home():
@@ -294,210 +149,165 @@ def api_state():
 
 
 @app.route("/api/generate", methods=["GET", "POST"])
-def api_generate():
-    assets = store.get_assets() or []
-    output = {}
-
-    for market in MARKETS:
-        symbol = find_asset(assets, market["aliases"])
-
-        if not symbol:
-            result = {
-                "signal": "WAIT",
-                "confidence": 0,
-                "candles": 0,
-                "reason": "Market not found in live feed",
-            }
-        else:
-            result = analyze_market(symbol)
-
-        output[market["name"]] = result
-
+def generate():
+    # The worker performs analysis from real stored data.
+    # This endpoint never invents a signal.
     with lock:
-        state["markets"] = output
-        state["last_update"] = int(time.time())
-
-    return jsonify({
-        "success": True,
-        "connection": state["connection"],
-        "results": output,
-    })
+        return jsonify({
+            "success": True,
+            "connection": state["connection"],
+            "results": state["markets"],
+            "message": "Latest available analysis returned"
+        })
 
 
-# ---------------- DASHBOARD UI ----------------
+@app.route("/health")
+def health():
+    return jsonify({"ok": True, "service": "QX QUOTAX AI ULTRA"})
 
-HTML = """
+
+HTML = r"""
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>QUOTEX LIVE AI DASHBOARD</title>
-
+<title>QX QUOTAX AI ULTRA</title>
 <style>
 *{box-sizing:border-box}
 body{
-    margin:0;
-    background:#07111f;
-    color:#fff;
-    font-family:Arial,sans-serif;
-    padding:15px;
+ margin:0;padding:15px;background:#07111f;color:#fff;
+ font-family:Arial,sans-serif
 }
-.container{max-width:850px;margin:auto}
-h1{text-align:center;color:#36d9ff;font-size:25px}
-.subtitle{text-align:center;color:#9aafc5}
+.wrap{max-width:850px;margin:auto}
+h1{text-align:center;color:#35d9ff;font-size:25px}
+.sub{text-align:center;color:#9db4cb}
 .status{
-    background:#122238;
-    padding:14px;
-    border-radius:12px;
-    margin:15px 0;
-    display:flex;
-    justify-content:space-between;
-    flex-wrap:wrap;
-    gap:10px;
+ display:flex;flex-wrap:wrap;justify-content:space-around;
+ gap:12px;background:#122238;padding:15px;
+ border-radius:12px;margin:16px 0
 }
 .card{
-    background:#122238;
-    border:1px solid #263c56;
-    padding:18px;
-    margin:13px 0;
-    border-radius:15px;
+ background:#122238;border:1px solid #29425e;
+ border-radius:15px;padding:17px;margin:13px 0
 }
-.pair{font-size:19px;font-weight:bold;color:#d7eaff}
+.pair{font-size:19px;font-weight:bold;color:#dcecff}
 .signal{
-    font-size:39px;
-    font-weight:bold;
-    text-align:center;
-    margin:16px 0;
+ text-align:center;font-size:42px;font-weight:bold;margin:18px 0
 }
-.UP{color:#00e69a}
+.UP{color:#00e6a0}
 .DOWN{color:#ff536b}
 .WAIT{color:#ffc857}
-.info{text-align:center;color:#a9bdd2;font-size:13px}
+.info{text-align:center;color:#a9bdd2;font-size:13px;line-height:1.8}
 button{
-    width:100%;
-    padding:17px;
-    background:#087fdb;
-    border:0;
-    color:white;
-    font-weight:bold;
-    font-size:18px;
-    border-radius:12px;
-    margin:12px 0;
+ width:100%;padding:17px;background:#087fdb;
+ color:white;border:0;border-radius:12px;
+ font-size:18px;font-weight:bold;margin:12px 0
 }
-button:disabled{opacity:.5}
-.small{font-size:12px;color:#93a9c0}
-.footer{text-align:center;color:#8298ad;font-size:12px;margin-top:22px}
+button:disabled{opacity:.6}
+.error{
+ color:#ffb3b3;background:#351d29;
+ padding:12px;border-radius:10px;
+ font-size:12px;overflow-wrap:anywhere
+}
+.note{color:#9bb1c8;font-size:12px;line-height:1.6}
+.footer{text-align:center;color:#8298ad;font-size:12px;margin:22px 0}
 </style>
 </head>
-
 <body>
-<div class="container">
-
-<h1>QUOTEX LIVE AI</h1>
-<div class="subtitle">3 MARKET • M1 • SIGNAL ONLY</div>
+<div class="wrap">
+<h1>QX QUOTAX AI ULTRA</h1>
+<div class="sub">100 SENSOR HYBRID • M1 • SIGNAL ONLY</div>
 
 <div class="status">
-    <div>Feed: <b id="connection">Checking...</b></div>
-    <div>Ticks: <b id="ticks">0</b></div>
-    <div>Candles: <b id="candles">0</b></div>
+ <div>Feed: <b id="connection">Checking</b></div>
+ <div>Ticks: <b id="ticks">0</b></div>
+ <div>Candles: <b id="candles">0</b></div>
+ <div>Venue: <b id="venue">-</b></div>
 </div>
 
 <button id="start" onclick="generate()">⭐ START / GENERATE SIGNAL</button>
-
 <div id="markets"></div>
+<div id="feedError"></div>
 
-<div class="footer">
-    1-minute analysis • No automatic trading<br>
-    Signals are not guaranteed. Verify live data before trading.
+<div class="note">
+Technical analysis and AI opinions are not guarantees.
+No automatic trading. Only real received market data is analyzed.
+A missing or unavailable market stays WAIT.
 </div>
-
+<div class="footer">QX QUOTAX AI ULTRA • M1 SIGNAL DASHBOARD</div>
 </div>
 
 <script>
-const names = ["AUDCHF","AUDCHF OTC","USD/BDT OTC"];
+const names=["AUDCHF","AUDCHF OTC","USD/BDT OTC"];
+
+function element(tag,cls,txt){
+ const e=document.createElement(tag);
+ if(cls)e.className=cls;
+ e.textContent=txt||"";
+ return e;
+}
 
 function draw(data){
-    document.getElementById("connection").textContent =
-        data.connection || "UNKNOWN";
+ document.getElementById("connection").textContent=data.connection||"-";
+ document.getElementById("ticks").textContent=data.ticks??0;
+ document.getElementById("candles").textContent=data.candles??0;
+ document.getElementById("venue").textContent=data.venue||"-";
 
-    document.getElementById("ticks").textContent =
-        data.ticks ?? 0;
+ const err=document.getElementById("feedError");
+ err.textContent="";
+ if(data.feed_error){
+   const box=element("div","error","Feed message: "+data.feed_error);
+   err.appendChild(box);
+ }
 
-    document.getElementById("candles").textContent =
-        data.candles ?? 0;
+ const box=document.getElementById("markets");
+ box.innerHTML="";
 
-    const box = document.getElementById("markets");
-    box.innerHTML = "";
-
-    names.forEach(name=>{
-        const item = (data.markets || {})[name] || {};
-        const signal = item.signal || "WAIT";
-
-        const card = document.createElement("div");
-        card.className = "card";
-
-        const title = document.createElement("div");
-        title.className = "pair";
-        title.textContent = name;
-
-        const value = document.createElement("div");
-        value.className = "signal " + signal;
-        value.textContent = signal;
-
-        const info = document.createElement("div");
-        info.className = "info";
-        info.textContent =
-            "Confidence: " + (item.confidence ?? 0) + "%";
-
-        const count = document.createElement("div");
-        count.className = "info";
-        count.textContent =
-            "Candles: " + (item.candles ?? 0);
-
-        const reason = document.createElement("div");
-        reason.className = "small";
-        reason.style.textAlign = "center";
-        reason.style.marginTop = "9px";
-        reason.textContent = item.reason || "";
-
-        card.append(title,value,info,count,reason);
-        box.appendChild(card);
-    });
+ names.forEach(name=>{
+   const item=(data.markets||{})[name]||{};
+   const signal=item.signal||"WAIT";
+   const card=element("div","card","");
+   card.appendChild(element("div","pair",name));
+   card.appendChild(element("div","signal "+signal,signal));
+   card.appendChild(element("div","info",
+     "Status: "+(item.status||"WAIT")+
+     " | Confidence: "+(item.confidence??0)+"%"));
+   card.appendChild(element("div","info",
+     "Candles: "+(item.candles??0)));
+   card.appendChild(element("div","info",
+     item.reason||"Waiting for data"));
+   if(item.ai_opinions){
+     card.appendChild(element("div","info",
+       "AI opinions: "+JSON.stringify(item.ai_opinions)));
+   }
+   box.appendChild(card);
+ });
 }
 
 async function refresh(){
-    try{
-        const response = await fetch("/api/state");
-        const data = await response.json();
-        draw(data);
-    }catch(e){
-        document.getElementById("connection").textContent =
-            "SERVER ERROR";
-    }
+ try{
+   const response=await fetch("/api/state");
+   const data=await response.json();
+   draw(data);
+ }catch(e){
+   document.getElementById("connection").textContent="ERROR";
+ }
 }
 
 async function generate(){
-    const button = document.getElementById("start");
-    button.disabled = true;
-    button.textContent = "ANALYZING...";
-
-    try{
-        const response = await fetch("/api/generate",{
-            method:"POST"
-        });
-        const data = await response.json();
-
-        if(data.results){
-            const current = await fetch("/api/state");
-            draw(await current.json());
-        }
-    }catch(e){
-        alert("Server connection failed");
-    }
-
-    button.disabled = false;
-    button.textContent = "⭐ START / GENERATE SIGNAL";
+ const button=document.getElementById("start");
+ button.disabled=true;
+ button.textContent="ANALYZING...";
+ try{
+   await fetch("/api/generate",{method:"POST"});
+   await refresh();
+ }catch(e){
+   alert("Dashboard request failed. Check Render logs.");
+ }finally{
+   button.disabled=false;
+   button.textContent="⭐ START / GENERATE SIGNAL";
+ }
 }
 
 refresh();
@@ -508,26 +318,15 @@ setInterval(refresh,3000);
 """
 
 
-# ---------------- START SERVER ----------------
-
-threading.Thread(
-    target=start_feed,
-    daemon=True
-).start()
-
-threading.Thread(
-    target=feed_monitor,
-    daemon=True
-).start()
-
-threading.Thread(
-    target=generate_signals,
-    daemon=True
-).start()
-
-
 if __name__ == "__main__":
-    logging.info("QUOTEX LIVE DASHBOARD STARTED ON PORT %s", PORT)
+    feed.start(store=store)
+
+    threading.Thread(
+        target=market_worker,
+        daemon=True,
+        name="MarketScanner"
+    ).start()
+
     app.run(
         host="0.0.0.0",
         port=PORT,
