@@ -7,17 +7,23 @@ import time
 from pathlib import Path
 
 
-DB_PATH = os.getenv("CANDLE_DB", "data/candles.db")
-
-
 class CandleStore:
-    def __init__(self, db_path=DB_PATH):
-        self.db_path = db_path
-        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, db_path=None):
+        self.db_path = db_path or os.getenv(
+            "CANDLE_DB", "data/candles.db"
+        )
+        Path(self.db_path).parent.mkdir(
+            parents=True, exist_ok=True
+        )
         self.initialize()
 
     def connect(self):
-        return sqlite3.connect(self.db_path, timeout=30)
+        db = sqlite3.connect(
+            self.db_path,
+            timeout=30
+        )
+        db.execute("PRAGMA journal_mode=WAL")
+        return db
 
     def initialize(self):
         with self.connect() as db:
@@ -32,39 +38,54 @@ class CandleStore:
                     volume REAL DEFAULT 0,
                     complete INTEGER DEFAULT 0,
                     source TEXT DEFAULT '',
-                    PRIMARY KEY (symbol, timestamp)
+                    PRIMARY KEY(symbol, timestamp)
                 )
             """)
+
             db.execute("""
-                CREATE TABLE IF NOT EXISTS feed_status (
-                    id INTEGER PRIMARY KEY,
-                    connected INTEGER DEFAULT 0,
-                    provider TEXT DEFAULT '',
-                    error TEXT DEFAULT '',
-                    updated INTEGER DEFAULT 0
+                CREATE TABLE IF NOT EXISTS ticks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    symbol TEXT NOT NULL,
+                    timestamp REAL NOT NULL,
+                    price REAL NOT NULL
                 )
             """)
+
             db.execute("""
-                INSERT OR IGNORE INTO feed_status
-                (id, connected, provider, error, updated)
-                VALUES (1, 0, '', '', 0)
-            """)
-            db.execute("""
-                CREATE INDEX IF NOT EXISTS candle_lookup
+                CREATE INDEX IF NOT EXISTS idx_candles
                 ON candles(symbol, timestamp)
             """)
 
+            db.execute("""
+                CREATE INDEX IF NOT EXISTS idx_ticks
+                ON ticks(symbol, timestamp)
+            """)
+
+    def add_tick(self, symbol, timestamp, price):
+        with self.connect() as db:
+            db.execute("""
+                INSERT INTO ticks(symbol, timestamp, price)
+                VALUES (?, ?, ?)
+            """, (
+                str(symbol).upper(),
+                float(timestamp),
+                float(price)
+            ))
+
     def add_candle(
-        self, symbol, timestamp, open_price, high, low,
-        close, volume=0, complete=1, source="unknown"
+        self, symbol, timestamp, open_price,
+        high, low, close, volume=0,
+        complete=1, source="MarketQX"
     ):
         with self.connect() as db:
             db.execute("""
-                INSERT INTO candles
-                (symbol, timestamp, open, high, low, close,
-                 volume, complete, source)
+                INSERT INTO candles(
+                    symbol, timestamp, open, high,
+                    low, close, volume, complete, source
+                )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(symbol, timestamp) DO UPDATE SET
+                ON CONFLICT(symbol, timestamp)
+                DO UPDATE SET
                     open=excluded.open,
                     high=excluded.high,
                     low=excluded.low,
@@ -73,19 +94,26 @@ class CandleStore:
                     complete=excluded.complete,
                     source=excluded.source
             """, (
-                symbol.upper(), int(timestamp),
-                float(open_price), float(high), float(low),
-                float(close), float(volume or 0),
-                int(bool(complete)), str(source)
+                str(symbol).upper(),
+                int(timestamp),
+                float(open_price),
+                float(high),
+                float(low),
+                float(close),
+                float(volume or 0),
+                int(bool(complete)),
+                str(source)
             ))
 
-    def get_candles(self, symbol, limit=100, completed_only=True):
+    def get_candles(
+        self, symbol, limit=120, completed_only=True
+    ):
         sql = """
-            SELECT symbol, timestamp, open, high, low, close,
-                   volume, complete, source
-            FROM candles WHERE symbol=?
+            SELECT timestamp, open, high, low, close
+            FROM candles
+            WHERE symbol=?
         """
-        params = [symbol.upper()]
+        params = [str(symbol).upper()]
 
         if completed_only:
             sql += " AND complete=1"
@@ -94,60 +122,41 @@ class CandleStore:
         params.append(int(limit))
 
         with self.connect() as db:
-            db.row_factory = sqlite3.Row
             rows = db.execute(sql, params).fetchall()
 
-        return [dict(row) for row in reversed(rows)]
-
-    def count(self, symbol=None):
-        with self.connect() as db:
-            if symbol:
-                row = db.execute(
-                    "SELECT COUNT(*) FROM candles WHERE symbol=?",
-                    (symbol.upper(),)
-                ).fetchone()
-            else:
-                row = db.execute(
-                    "SELECT COUNT(*) FROM candles"
-                ).fetchone()
-        return int(row[0])
+        return list(reversed(rows))
 
     def stats(self):
         with self.connect() as db:
-            total = db.execute(
+            candles = db.execute(
                 "SELECT COUNT(*) FROM candles"
             ).fetchone()[0]
+
             completed = db.execute(
                 "SELECT COUNT(*) FROM candles WHERE complete=1"
             ).fetchone()[0]
+
+            ticks = db.execute(
+                "SELECT COUNT(*) FROM ticks"
+            ).fetchone()[0]
+
+            last_tick = db.execute(
+                "SELECT MAX(timestamp) FROM ticks"
+            ).fetchone()[0]
+
         return {
-            "candles": int(total),
-            "completed_candles": int(completed)
+            "candles": int(candles),
+            "completed_candles": int(completed),
+            "ticks": int(ticks),
+            "last_tick": last_tick
         }
 
-    def set_feed_status(self, connected, provider="", error=""):
+    def clear_old_ticks(self, keep=50000):
         with self.connect() as db:
             db.execute("""
-                UPDATE feed_status
-                SET connected=?, provider=?, error=?, updated=?
-                WHERE id=1
-            """, (
-                int(bool(connected)),
-                str(provider),
-                str(error or "")[:1000],
-                int(time.time())
-            ))
-
-    def get_feed_status(self):
-        with self.connect() as db:
-            db.row_factory = sqlite3.Row
-            row = db.execute(
-                "SELECT * FROM feed_status WHERE id=1"
-            ).fetchone()
-
-        return dict(row) if row else {
-            "connected": 0,
-            "provider": "",
-            "error": "No feed status",
-            "updated": 0
-        }
+                DELETE FROM ticks
+                WHERE id NOT IN (
+                    SELECT id FROM ticks
+                    ORDER BY id DESC LIMIT ?
+                )
+            """, (int(keep),))
