@@ -1,234 +1,333 @@
-#!/usr/bin/env python3
 import os
 import time
-import json
 import logging
 import threading
+from datetime import datetime, timezone
+
 import requests
 
-BASE = "https://otcharts.com"
-KEY = os.getenv("OTCHARTS_API_KEY", "").strip()
-VENUE = os.getenv("OTCHARTS_VENUE", "quotex").strip()
-PERIOD = 60
+log = logging.getLogger("OTCFEED")
 
-log = logging.getLogger("OTCHARTS")
+BASE_URL = "https://otcfeed.com"
+API_KEY = os.getenv("OTCFEED_API_KEY", "").strip()
+POLL_INTERVAL = max(300, int(os.getenv("OTCFEED_POLL_INTERVAL", "600")))
+
+VENUE = "quotex"
 
 
 class MultiFeed:
-    def __init__(self, assets=None, periods=None, store=None, **kwargs):
+    def __init__(
+        self,
+        store,
+        assets=None,
+        periods=None,
+        wait_instruments=75,
+        verbose=True,
+    ):
         self.store = store
-        self.assets = []
+        self.assets = assets or []
         self.periods = periods or [60]
-        self.connected = False
-        self.running = False
+        self.wait_instruments = wait_instruments
+        self.verbose = verbose
+
+        self.symbols = []
         self.error = None
+        self.status = "NOT_STARTED"
+        self.last_update = None
         self.tick_count = 0
-        self.candle_count = 0
-        self.last_tick = None
-        self.thread = None
-        self.stop_event = threading.Event()
-        self.session = requests.Session()
-        self.session.headers.update({
-            "Authorization": f"Bearer {KEY}",
-            "User-Agent": "QX-Quant-Dashboard/1.0",
-            "Accept": "application/json"
+
+        self._stop = threading.Event()
+        self._thread = None
+        self._session = requests.Session()
+        self._session.headers.update({
+            "Authorization": f"Bearer {API_KEY}",
+            "Accept": "application/json",
+            "User-Agent": "QX-Quant-OTCFeed/1.0",
         })
 
-    def _get(self, path, params=None, stream=False):
-        if not KEY:
-            raise RuntimeError("OTCHARTS_API_KEY is missing")
-        response = self.session.get(
-            BASE + path,
+        self._prepare_store()
+
+    def _prepare_store(self):
+        if not hasattr(self.store, "get_candle_count"):
+            self.store.get_candle_count = self._get_candle_count
+
+        if not hasattr(self.store, "get_tick_count"):
+            self.store.get_tick_count = lambda: 0
+
+        original = getattr(self.store, "get_candles", None)
+
+        if original and not getattr(self.store, "_otcfeed_wrapped", False):
+            def compatible_get_candles(*args, **kwargs):
+                kwargs.pop("completed_only", None)
+                return original(*args, **kwargs)
+
+            self.store.get_candles = compatible_get_candles
+            self.store._otcfeed_wrapped = True
+
+    def _get_candle_count(self):
+        try:
+            if hasattr(self.store, "conn"):
+                row = self.store.conn.execute(
+                    "SELECT COUNT(*) FROM candles"
+                ).fetchone()
+                return int(row[0]) if row else 0
+        except Exception:
+            pass
+        return 0
+
+    def _request(self, endpoint, params=None):
+        if not API_KEY:
+            raise RuntimeError("OTCFEED_API_KEY environment variable is missing")
+
+        response = self._session.get(
+            BASE_URL + endpoint,
             params=params,
-            timeout=(15, 60 if stream else 25),
-            stream=stream
+            timeout=25,
         )
-        if response.status_code != 200:
-            body = response.text[:300]
+
+        if response.status_code == 401:
+            raise RuntimeError("OTCFeed API key invalid or unauthorized")
+
+        if response.status_code == 403:
             raise RuntimeError(
-                f"OTCharts HTTP {response.status_code}: {body}"
+                "OTCFeed access denied. Free plan may not support this endpoint."
             )
-        return response
+
+        response.raise_for_status()
+        data = response.json()
+
+        if isinstance(data, dict) and data.get("error"):
+            raise RuntimeError(str(data["error"]))
+
+        return data
 
     @staticmethod
-    def _clean(value):
-        return "".join(c for c in str(value).upper() if c.isalnum())
+    def _items(data):
+        if isinstance(data, list):
+            return data
 
-    def _catalogue(self):
-        data = self._get(
-            "/v1/symbols", {"venue": VENUE}
-        ).json()
-        return data.get("symbols", [])
+        if isinstance(data, dict):
+            for key in ("data", "symbols", "candles", "results", "items"):
+                value = data.get(key)
+                if isinstance(value, list):
+                    return value
 
-    def _find_symbol(self, catalogue, aliases):
-        wanted = {self._clean(x) for x in aliases}
-        for item in catalogue:
-            symbol = item.get("symbol", "")
-            name = item.get("name", "")
-            if self._clean(symbol) in wanted:
-                return symbol
-            if self._clean(name) in wanted:
-                return symbol
+        return []
+
+    def _load_symbols(self):
+        data = self._request("/v1/symbols")
+        items = self._items(data)
+
+        found = []
+
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+
+            symbol = (
+                item.get("symbol")
+                or item.get("id")
+                or item.get("name")
+            )
+
+            if not symbol:
+                continue
+
+            symbol = str(symbol)
+
+            broker = str(
+                item.get("broker", item.get("venue", "quotex"))
+            ).lower()
+
+            if not symbol.lower().endswith("_otc"):
+                continue
+
+            if broker not in ("quotex", "qx", "otc", ""):
+                continue
+
+            found.append(symbol)
+
+        preferred = [
+            "AUDCHF_otc",
+            "USDBDT_otc",
+            "EURUSD_otc",
+            "GBPUSD_otc",
+            "USDJPY_otc",
+        ]
+
+        ordered = [s for s in preferred if s in found]
+        ordered.extend(s for s in found if s not in ordered)
+
+        if self.assets:
+            requested = set(self.assets)
+            selected = [s for s in ordered if s in requested]
+            if selected:
+                ordered = selected
+
+        self.symbols = ordered[:5]
+
+        if not self.symbols:
+            raise RuntimeError("No Quotex OTC symbols returned by OTCFeed")
+
+    @staticmethod
+    def _timestamp(value):
+        if isinstance(value, (int, float)):
+            stamp = float(value)
+            if stamp > 10_000_000_000:
+                stamp /= 1000
+            return int(stamp)
+
+        if isinstance(value, str):
+            try:
+                parsed = datetime.fromisoformat(
+                    value.replace("Z", "+00:00")
+                )
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                return int(parsed.timestamp())
+            except ValueError:
+                return None
+
         return None
 
-    def _load_history(self, symbol):
-        data = self._get("/v1/candles", {
-            "venue": VENUE,
-            "symbol": symbol,
-            "tf": PERIOD,
-            "limit": 120
-        }).json()
+    def _save_candle(self, symbol, candle):
+        if not isinstance(candle, dict):
+            return False
 
-        rows = data.get("candles", [])
-        for row in rows:
-            self.store.add_candle(
-                symbol=symbol,
-                timestamp=row.get("time"),
-                open_price=row.get("open"),
-                high=row.get("high"),
-                low=row.get("low"),
-                close=row.get("close"),
-                volume=row.get("volume", 0),
-                period=PERIOD
-            )
-        self.candle_count += len(rows)
+        complete = candle.get("complete", candle.get("is_complete", False))
 
-    def _stream(self, symbols):
-        response = self._get(
-            "/v1/stream",
-            {"venue": VENUE, "symbol": ",".join(symbols)},
-            stream=True
+        if complete is not True:
+            return False
+
+        timestamp = self._timestamp(
+            candle.get("timestamp")
+            or candle.get("time")
+            or candle.get("open_time")
+            or candle.get("t")
         )
-        self.connected = True
-        self.error = None
 
-        event_name = ""
-        for line in response.iter_lines(decode_unicode=True):
-            if self.stop_event.is_set():
-                break
-            if not line:
-                continue
-            if line.startswith("event:"):
-                event_name = line[6:].strip()
-            elif line.startswith("data:"):
-                try:
-                    data = json.loads(line[5:].strip())
-                except Exception:
-                    continue
-
-                if event_name == "tick":
-                    symbol = data.get("symbol")
-                    price = data.get("price")
-                    ts = data.get("time", time.time())
-                    if symbol and price and self.store:
-                        if self.store.add_tick(
-                            symbol, price, timestamp=ts, period=PERIOD
-                        ):
-                            self.tick_count += 1
-                            self.last_tick = ts
-
-                elif event_name == "closed":
-                    log.warning("Some instruments are closed: %s", data)
-                elif event_name == "dropped":
-                    log.warning("Some instruments were dropped: %s", data)
-                elif event_name in ("replaced", "error"):
-                    log.warning("Stream event %s: %s", event_name, data)
-
-        self.connected = False
-
-    def _worker(self):
-        self.running = True
         try:
-            if not KEY:
-                raise RuntimeError("OTCHARTS_API_KEY is missing")
+            open_price = float(candle.get("open", candle.get("o")))
+            high_price = float(candle.get("high", candle.get("h")))
+            low_price = float(candle.get("low", candle.get("l")))
+            close_price = float(candle.get("close", candle.get("c")))
+        except (TypeError, ValueError):
+            return False
 
-            catalogue = self._catalogue()
+        if timestamp is None:
+            return False
 
-            targets = [
-                ("AUDCHF", ["AUDCHF"]),
-                ("AUDCHF OTC", ["AUDCHF_otc", "AUDCHF-OTC"]),
-                ("USD/BDT OTC", ["USDBDT_otc", "USDBDT-OTC"])
-            ]
+        if min(open_price, high_price, low_price, close_price) <= 0:
+            return False
 
-            for name, aliases in targets:
-                symbol = self._find_symbol(catalogue, aliases)
-                if symbol:
-                    self.assets.append(symbol)
-                    log.info("Market found: %s -> %s", name, symbol)
-                else:
-                    log.warning(
-                        "Market not available in venue %s: %s",
-                        VENUE, name
-                    )
+        if high_price < max(open_price, close_price, low_price):
+            return False
 
-            if not self.assets:
-                raise RuntimeError(
-                    f"No requested symbols found in OTCharts venue '{VENUE}'"
-                )
+        if low_price > min(open_price, close_price, high_price):
+            return False
 
-            # Load history once. Never poll candles repeatedly.
-            for symbol in self.assets:
-                if self.store.get_candle_count(symbol) < 60:
-                    self._load_history(symbol)
+        row = [
+            timestamp,
+            open_price,
+            close_price,
+            high_price,
+            low_price,
+        ]
 
-            # Free API has no live stream; the provider will return
-            # its plan/permission error. Do not fake a connection.
-            while not self.stop_event.is_set():
-                try:
-                    self._stream(self.assets)
-                except Exception as exc:
-                    self.connected = False
-                    self.error = str(exc)
-                    log.error("OTCharts stream: %s", self.error)
-                    if "402" in self.error or "403" in self.error:
-                        break
-                    self.stop_event.wait(20)
-
-        except Exception as exc:
-            self.error = str(exc)
-            self.connected = False
-            log.exception("OTCharts startup failed")
-        finally:
-            self.running = False
-            self.connected = False
-
-    def start(self, store=None):
-        if store is not None:
-            self.store = store
-        if self.running:
+        try:
+            self.store.add_candle(symbol, 60, row)
             return True
-        self.stop_event.clear()
-        self.thread = threading.Thread(
-            target=self._worker, daemon=True
+        except TypeError:
+            try:
+                self.store.add_candle(symbol, row)
+                return True
+            except Exception:
+                log.exception("Candle save failed: %s", symbol)
+                return False
+        except Exception:
+            log.exception("Candle save failed: %s", symbol)
+            return False
+
+    def _load_candles(self, symbol):
+        data = self._request(
+            "/v1/candles",
+            {
+                "symbol": symbol,
+                "tf": "1m",
+                "limit": 180,
+            },
         )
-        self.thread.start()
-        return True
 
-    def stop(self):
-        self.stop_event.set()
-        self.connected = False
-        self.running = False
+        saved = 0
 
-    def get_status(self):
-        return {
-            "provider": "OTCharts",
-            "venue": VENUE,
-            "connected": self.connected,
-            "running": self.running,
-            "error": self.error,
-            "tick_count": self.tick_count,
-            "candle_count": self.candle_count,
-            "last_tick": self.last_tick,
-            "assets": self.assets
-        }
+        for candle in self._items(data):
+            if self._save_candle(symbol, candle):
+                saved += 1
 
+        return saved
 
-def timestamp(value=None):
-    if value is None:
-        return time.time()
-    value = float(value)
-    return value / 1000 if value > 10_000_000_000 else value
+    def poll_once(self):
+        self.status = "CONNECTING"
+        self._load_symbols()
 
+        total_saved = 0
+        errors = []
 
-def classify_source(symbol):
-    return "otc" if "OTC" in str(symbol).upper() else "live"
+        for symbol in self.symbols:
+            if self._stop.is_set():
+                break
+
+            try:
+                total_saved += self._load_candles(symbol)
+            except Exception as exc:
+                errors.append(f"{symbol}: {exc}")
+                log.warning("Candle request failed: %s", exc)
+
+        self.last_update = datetime.now(timezone.utc).isoformat()
+
+        if errors and total_saved == 0:
+            self.status = "ERROR"
+            self.error = "; ".join(errors)
+        else:
+            self.status = "CONNECTED"
+            self.error = "; ".join(errors) if errors else None
+
+        log.info(
+            "OTCFeed poll complete: symbols=%s saved=%s ticks=0 status=%s",
+            len(self.symbols),
+            total_saved,
+            self.status,
+        )
+
+        return total_saved
+
+    def _run(self):
+        while not self._stop.is_set():
+            try:
+                self.poll_once()
+            except Exception as exc:
+                self.error = str(exc)
+                self.status = "ERROR"
+                log.exception("OTCFeed error")
+
+            self._stop.wait(POLL_INTERVAL)
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="otcfeed-candles",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def close(self):
+        self._stop.set()
+
+        if self._thread:
+            self._thread.join(timeout=3)
+
+        self._session.close()
