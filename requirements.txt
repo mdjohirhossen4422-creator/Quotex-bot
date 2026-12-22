@@ -1,2 +1,3 @@
 Flask
-websocket-client==1.8.0
+requests
+gunicorn
