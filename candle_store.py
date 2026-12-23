@@ -1,4 +1,5 @@
 import os
+import math
 import sqlite3
 import threading
 from pathlib import Path
@@ -9,21 +10,18 @@ class CandleStore:
         self.path = path or os.getenv(
             "CANDLE_DB", "data/candles.db"
         )
-        Path(self.path).parent.mkdir(
-            parents=True, exist_ok=True
-        )
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
-        self.init_db()
+        self._init_db()
 
-    def connect(self):
-        db = sqlite3.connect(
-            self.path, timeout=30
-        )
+    def _connect(self):
+        db = sqlite3.connect(self.path, timeout=30)
         db.row_factory = sqlite3.Row
         return db
 
-    def init_db(self):
-        with self.lock, self.connect() as db:
+    def _init_db(self):
+        with self.lock, self._connect() as db:
+            db.execute("PRAGMA journal_mode=WAL")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS candles (
                     symbol TEXT NOT NULL,
@@ -38,97 +36,94 @@ class CandleStore:
                 )
             """)
             db.execute("""
-                CREATE INDEX IF NOT EXISTS candle_lookup
+                CREATE INDEX IF NOT EXISTS idx_candle_time
                 ON candles(symbol, timestamp)
             """)
 
     def add_candle(
-        self, symbol, timestamp, open, high,
-        low, close, volume=0, complete=True
+        self, symbol, timestamp, open, high, low, close,
+        volume=0, complete=True
     ):
-        timestamp = int(timestamp)
+        try:
+            timestamp = int(timestamp)
+            if timestamp > 10_000_000_000:
+                timestamp //= 1000
 
-        if timestamp > 10_000_000_000:
-            timestamp //= 1000
+            o, h, l, c = map(float, (open, high, low, close))
+            v = float(volume or 0)
 
-        values = [
-            float(open), float(high),
-            float(low), float(close)
-        ]
+            if not all(math.isfinite(x) for x in (o, h, l, c, v)):
+                return False
 
-        if not all(
-            __import__("math").isfinite(x)
-            for x in values
-        ):
+            if h < max(o, l, c) or l > min(o, h, c):
+                return False
+
+            if timestamp <= 0:
+                return False
+
+            with self.lock, self._connect() as db:
+                db.execute("""
+                    INSERT OR REPLACE INTO candles
+                    (symbol,timestamp,open,high,low,close,volume,complete)
+                    VALUES (?,?,?,?,?,?,?,?)
+                """, (
+                    symbol, timestamp, o, h, l, c, v,
+                    int(bool(complete))
+                ))
+            return True
+
+        except (TypeError, ValueError, OverflowError):
             return False
 
-        if values[1] < max(values[0], values[3], values[2]):
-            return False
-
-        if values[2] > min(values[0], values[3], values[1]):
-            return False
-
-        with self.lock, self.connect() as db:
-            db.execute("""
-                INSERT OR REPLACE INTO candles
-                (symbol,timestamp,open,high,low,close,
-                 volume,complete)
-                VALUES (?,?,?,?,?,?,?,?)
-            """, (
-                symbol, timestamp,
-                values[0], values[1],
-                values[2], values[3],
-                float(volume or 0),
-                int(bool(complete))
+    def add_many(self, symbol, candles):
+        saved = 0
+        for candle in candles:
+            saved += int(self.add_candle(
+                symbol=symbol,
+                timestamp=candle["time"],
+                open=candle["open"],
+                high=candle["high"],
+                low=candle["low"],
+                close=candle["close"],
+                volume=candle.get("volume", 0),
+                complete=candle.get("complete", True)
             ))
+        return saved
 
-        return True
+    def get_candles(self, symbol, limit=200, completed_only=True):
+        limit = max(1, min(int(limit), 5000))
 
-    def get_candles(
-        self, symbol, limit=200,
-        completed_only=True
-    ):
-        query = """
-            SELECT * FROM candles
-            WHERE symbol=?
-        """
-        params = [symbol]
+        sql = "SELECT * FROM candles WHERE symbol=?"
+        args = [symbol]
 
         if completed_only:
-            query += " AND complete=1"
+            sql += " AND complete=1"
 
-        query += " ORDER BY timestamp DESC LIMIT ?"
-        params.append(max(1, min(int(limit), 5000)))
+        sql += " ORDER BY timestamp DESC LIMIT ?"
+        args.append(limit)
 
-        with self.lock, self.connect() as db:
-            rows = db.execute(
-                query, params
-            ).fetchall()
+        with self.lock, self._connect() as db:
+            rows = db.execute(sql, args).fetchall()
 
-        return [
-            dict(row)
-            for row in reversed(rows)
-        ]
+        return [dict(row) for row in reversed(rows)]
 
     def count(self, symbol=None):
-        with self.lock, self.connect() as db:
+        with self.lock, self._connect() as db:
             if symbol:
                 row = db.execute(
-                    "SELECT COUNT(*) n FROM candles "
-                    "WHERE symbol=?", (symbol,)
+                    "SELECT COUNT(*) AS n FROM candles WHERE symbol=?",
+                    (symbol,)
                 ).fetchone()
             else:
                 row = db.execute(
-                    "SELECT COUNT(*) n FROM candles"
+                    "SELECT COUNT(*) AS n FROM candles"
                 ).fetchone()
-
         return int(row["n"])
 
     def latest_timestamp(self, symbol):
-        with self.lock, self.connect() as db:
+        with self.lock, self._connect() as db:
             row = db.execute(
-                "SELECT MAX(timestamp) t FROM candles "
-                "WHERE symbol=?", (symbol,)
+                "SELECT MAX(timestamp) AS t FROM candles WHERE symbol=?",
+                (symbol,)
             ).fetchone()
-
         return row["t"]
