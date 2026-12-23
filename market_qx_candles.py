@@ -1,15 +1,4 @@
 #!/usr/bin/env python3
-"""
-QX QUANT - OTCFeed M1 Candle Provider
-
-Free API:
-- 15-minute delayed candles
-- REST API only
-- No live tick stream
-- Daily request limit applies
-
-No fake candles or fabricated ticks.
-"""
 
 import os
 import json
@@ -23,11 +12,6 @@ import urllib.error
 from datetime import datetime, timezone, timedelta
 
 log = logging.getLogger("OTCFeed")
-
-
-# --------------------------------------------------
-# CONFIGURATION
-# --------------------------------------------------
 
 BASE_URL = "https://otcfeed.com"
 
@@ -43,29 +27,20 @@ PERIOD = 60
 TIMEFRAME = "1m"
 CANDLE_LIMIT = 200
 
-# Five pairs, minimum 300 seconds:
-# approximately 1440 requests/day at minimum interval.
 POLL_INTERVAL = max(
     300,
     int(os.getenv("OTCFEED_POLL_SECONDS", "420"))
 )
 
 REQUEST_TIMEOUT = 25
-
-# Generic 429 cooldown
 RATE_LIMIT_COOLDOWN = 120
-
-# Daily free-plan limit resets at 00:00 UTC
-DAILY_LIMIT_COOLDOWN = True
 
 
 class FeedHTTPError(Exception):
     def __init__(self, status, message):
         self.status = status
-        self.message = message
-        super().__init__(
-            f"HTTP {status}: {message}"
-        )
+        self.message = str(message)
+        super().__init__(f"HTTP {status}: {message}")
 
 
 class MultiFeed:
@@ -79,15 +54,8 @@ class MultiFeed:
         verbose=True
     ):
         self.store = store
-
-        self.assets = list(
-            assets or SYMBOLS
-        )
-
-        self.periods = list(
-            periods or [PERIOD]
-        )
-
+        self.assets = list(assets or SYMBOLS)
+        self.periods = list(periods or [PERIOD])
         self.verbose = verbose
 
         self.api_key = os.getenv(
@@ -102,15 +70,17 @@ class MultiFeed:
         self.failed_count = 0
         self.saved_count = 0
 
+        self.active_symbol = self.assets[0] if self.assets else None
+        self.symbol_index = 0
+
+        self.unavailable = set()
+        self.empty_attempts = {}
+
         self._stop_event = threading.Event()
         self._thread = None
         self._lock = threading.RLock()
 
         self.rate_limited_until = 0
-
-    # --------------------------------------------------
-    # STATUS
-    # --------------------------------------------------
 
     @property
     def status(self):
@@ -118,7 +88,7 @@ class MultiFeed:
 
     @property
     def tick_count(self):
-        # REST candle API does not provide tick data.
+        # REST provider does not supply live ticks.
         return 0
 
     @property
@@ -140,18 +110,11 @@ class MultiFeed:
                 error
             )
 
-    # --------------------------------------------------
-    # DAILY RATE LIMIT RESET
-    # --------------------------------------------------
-
     def _seconds_until_utc_reset(self):
         now = datetime.now(timezone.utc)
+        tomorrow = now.date() + timedelta(days=1)
 
-        tomorrow = (
-            now.date() + timedelta(days=1)
-        )
-
-        reset_time = datetime(
+        reset = datetime(
             tomorrow.year,
             tomorrow.month,
             tomorrow.day,
@@ -161,11 +124,11 @@ class MultiFeed:
 
         return max(
             60,
-            int((reset_time - now).total_seconds())
+            int((reset - now).total_seconds())
         )
 
     def _handle_rate_limit(self, message):
-        msg = str(message).lower()
+        text = str(message).lower()
 
         daily_words = (
             "daily",
@@ -175,14 +138,8 @@ class MultiFeed:
             "daily limit"
         )
 
-        is_daily = any(
-            word in msg for word in daily_words
-        )
-
-        if DAILY_LIMIT_COOLDOWN and is_daily:
-            wait_seconds = (
-                self._seconds_until_utc_reset()
-            )
+        if any(word in text for word in daily_words):
+            wait_seconds = self._seconds_until_utc_reset()
 
             self.rate_limited_until = (
                 time.time() + wait_seconds
@@ -190,31 +147,17 @@ class MultiFeed:
 
             self._set_status(
                 "RATE_LIMITED",
-                "Daily API limit reached. "
-                "Waiting for 00:00 UTC reset."
-            )
-
-            log.warning(
-                "Daily limit reached. Waiting %s seconds.",
-                wait_seconds
+                "Daily API limit reached. Waiting for UTC reset."
             )
 
         else:
-            wait_seconds = RATE_LIMIT_COOLDOWN
-
             self.rate_limited_until = (
-                time.time() + wait_seconds
+                time.time() + RATE_LIMIT_COOLDOWN
             )
 
             self._set_status(
                 "RATE_LIMITED",
-                "API rate limit reached. "
-                "Waiting before retry."
-            )
-
-            log.warning(
-                "Rate limit reached. Waiting %s seconds.",
-                wait_seconds
+                "API rate limit reached."
             )
 
     def _wait(self, seconds):
@@ -230,10 +173,6 @@ class MultiFeed:
                 min(remaining, 5)
             )
 
-    # --------------------------------------------------
-    # HTTP REQUEST
-    # --------------------------------------------------
-
     def _request(self, path, params=None):
 
         if not self.api_key:
@@ -242,9 +181,7 @@ class MultiFeed:
                 "OTCFEED_API_KEY is missing in Render Environment."
             )
 
-        query = urllib.parse.urlencode(
-            params or {}
-        )
+        query = urllib.parse.urlencode(params or {})
 
         url = BASE_URL + path
 
@@ -254,9 +191,7 @@ class MultiFeed:
         request = urllib.request.Request(
             url,
             headers={
-                "Authorization": (
-                    "Bearer " + self.api_key
-                ),
+                "Authorization": "Bearer " + self.api_key,
                 "Accept": "application/json",
                 "User-Agent": "QX-QUANT/1.0"
             },
@@ -285,10 +220,7 @@ class MultiFeed:
                 if not data.get("ok", False):
                     raise FeedHTTPError(
                         response.status,
-                        data.get(
-                            "error",
-                            "API returned ok=false"
-                        )
+                        data.get("error", "API returned ok=false")
                     )
 
                 return data
@@ -303,9 +235,8 @@ class MultiFeed:
 
                 try:
                     error_data = json.loads(body)
-                    message = error_data.get(
-                        "error", body
-                    )
+                    message = error_data.get("error", body)
+
                 except Exception:
                     message = body
 
@@ -327,9 +258,42 @@ class MultiFeed:
                 "OTCFeed request timed out."
             )
 
-    # --------------------------------------------------
-    # FETCH ONE SYMBOL
-    # --------------------------------------------------
+    def _advance_symbol(self, reason):
+
+        if not self.assets:
+            return
+
+        old_symbol = self.active_symbol
+
+        with self._lock:
+            self.unavailable.add(old_symbol)
+
+            for offset in range(1, len(self.assets) + 1):
+
+                index = (
+                    self.symbol_index + offset
+                ) % len(self.assets)
+
+                candidate = self.assets[index]
+
+                if candidate not in self.unavailable:
+                    self.symbol_index = index
+                    self.active_symbol = candidate
+
+                    log.warning(
+                        "Pair changed: %s -> %s | %s",
+                        old_symbol,
+                        candidate,
+                        reason
+                    )
+
+                    return
+
+            # All pairs marked unavailable:
+            # restart checking from priority pair.
+            self.unavailable.clear()
+            self.symbol_index = 0
+            self.active_symbol = self.assets[0]
 
     def fetch_symbol(self, symbol):
 
@@ -349,6 +313,25 @@ class MultiFeed:
                 "Invalid candle list for " + symbol
             )
 
+        if not candles:
+            attempts = self.empty_attempts.get(symbol, 0) + 1
+            self.empty_attempts[symbol] = attempts
+
+            if attempts >= 3:
+                self._advance_symbol(
+                    "Repeated empty candle responses"
+                )
+
+            log.warning(
+                "%s returned empty candles. Attempts=%s",
+                symbol,
+                attempts
+            )
+
+            return 0
+
+        self.empty_attempts[symbol] = 0
+
         saved = 0
         skipped = 0
 
@@ -358,7 +341,6 @@ class MultiFeed:
                 skipped += 1
                 continue
 
-            # Do not save unfinished candles.
             if candle.get("complete") is False:
                 skipped += 1
                 continue
@@ -403,113 +385,101 @@ class MultiFeed:
 
         return saved
 
-    # --------------------------------------------------
-    # POLL ALL SYMBOLS
-    # --------------------------------------------------
-
     def poll_once(self):
 
-        success = 0
-        failed = 0
-        total_saved = 0
-
-        for symbol in self.assets:
-
-            if self._stop_event.is_set():
-                break
-
-            try:
-                saved = self.fetch_symbol(symbol)
-
-                success += 1
-                total_saved += saved
-
-            except FeedHTTPError as exc:
-
-                failed += 1
-
-                log.error(
-                    "%s API error: %s",
-                    symbol,
-                    exc
-                )
-
-                if exc.status == 429:
-                    self._handle_rate_limit(
-                        exc.message
-                    )
-                    break
-
-                if exc.status == 401:
-                    self._set_status(
-                        "AUTH_ERROR",
-                        "API key invalid or revoked."
-                    )
-                    break
-
-                if exc.status == 403:
-                    self._set_status(
-                        "PLAN_ERROR",
-                        str(exc)
-                    )
-
-            except Exception as exc:
-
-                failed += 1
-
-                log.exception(
-                    "Feed error for %s",
-                    symbol
-                )
-
-                self.last_error = str(exc)
-
-            # Small spacing between requests
-            self._wait(2)
-
-        self.success_count = success
-        self.failed_count = failed
-        self.saved_count += total_saved
-
-        if self.connection == "RATE_LIMITED":
+        if not self.active_symbol:
+            self._set_status(
+                "ERROR",
+                "No configured OTC symbols."
+            )
             return
 
-        if self.connection in (
-            "AUTH_ERROR",
-            "PLAN_ERROR"
-        ):
-            return
+        symbol = self.active_symbol
 
-        if success > 0:
+        try:
+            saved = self.fetch_symbol(symbol)
 
+            self.success_count += 1
+            self.saved_count += saved
+            self.failed_count = 0
             self.last_success = int(time.time())
 
-            if failed:
-                self._set_status(
-                    "PARTIAL",
-                    f"{success} pairs successful; "
-                    f"{failed} pairs failed."
-                )
-            else:
+            if self.connection not in (
+                "RATE_LIMITED",
+                "AUTH_ERROR",
+                "PLAN_ERROR"
+            ):
                 self._set_status(
                     "CONNECTED",
                     ""
                 )
 
-        else:
-            self._set_status(
-                "ERROR",
-                self.last_error or "No pair returned data."
+        except FeedHTTPError as exc:
+
+            self.failed_count += 1
+
+            log.error(
+                "%s API error: %s",
+                symbol,
+                exc
             )
 
-    # --------------------------------------------------
-    # BACKGROUND LOOP
-    # --------------------------------------------------
+            if exc.status == 429:
+                self._handle_rate_limit(exc.message)
+                return
+
+            if exc.status == 401:
+                self._set_status(
+                    "AUTH_ERROR",
+                    "API key invalid or revoked."
+                )
+                return
+
+            if exc.status == 403:
+                self._set_status(
+                    "PLAN_ERROR",
+                    str(exc)
+                )
+                return
+
+            # Only an explicit unknown-symbol response
+            # counts as evidence to try another pair.
+            message = exc.message.lower()
+
+            if (
+                "unknown symbol" in message
+                or "invalid symbol" in message
+                or "symbol not found" in message
+            ):
+                self._advance_symbol(
+                    "Provider rejected symbol"
+                )
+
+            self._set_status(
+                "ERROR",
+                str(exc)
+            )
+
+        except Exception as exc:
+
+            self.failed_count += 1
+
+            self.last_error = str(exc)
+
+            log.exception(
+                "Feed error for %s",
+                symbol
+            )
+
+            self._set_status(
+                "ERROR",
+                str(exc)
+            )
 
     def _loop(self):
 
         log.info(
-            "OTCFeed started. Symbols=%s Poll=%ss",
+            "OTCFeed started. Priority=%s Poll=%ss",
             self.assets,
             POLL_INTERVAL
         )
@@ -521,7 +491,6 @@ class MultiFeed:
                     "AUTH_ERROR",
                     "OTCFEED_API_KEY is missing."
                 )
-
                 self._wait(300)
                 continue
 
@@ -544,29 +513,21 @@ class MultiFeed:
             if self._stop_event.is_set():
                 break
 
-            if self.connection == "RATE_LIMITED":
-                continue
-
-            if self.connection == "AUTH_ERROR":
-                self._wait(900)
-                continue
-
-            if self.connection == "PLAN_ERROR":
-                self._wait(900)
+            if self.connection in (
+                "RATE_LIMITED",
+                "AUTH_ERROR",
+                "PLAN_ERROR"
+            ):
+                self._wait(30)
                 continue
 
             self._wait(POLL_INTERVAL)
 
         log.info("OTCFeed stopped.")
 
-    # --------------------------------------------------
-    # START / STOP
-    # --------------------------------------------------
-
     def start(self):
 
         if self.running:
-            log.info("OTCFeed already running.")
             return
 
         self._stop_event.clear()
@@ -589,8 +550,6 @@ class MultiFeed:
             self._thread.join(timeout=10)
 
         self._set_status("DISCONNECTED")
-
-        log.info("OTCFeed stopped.")
 
     def close(self):
         self.stop()
