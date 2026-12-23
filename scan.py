@@ -11,7 +11,7 @@ STRONG_SCORE = 90
 def _parse(rows):
     candles = []
 
-    for row in rows:
+    for row in rows or []:
         try:
             if isinstance(row, dict):
                 op = float(row["open"])
@@ -48,35 +48,35 @@ def _ema(values, length):
     if len(values) < length:
         return None
 
-    multiplier = 2 / (length + 1)
+    alpha = 2.0 / (length + 1)
     result = sum(values[:length]) / length
 
     for value in values[length:]:
-        result = (value - result) * multiplier + result
+        result += alpha * (value - result)
 
     return result
 
 
 def _rsi(values, length=14):
     if len(values) <= length:
-        return 50
+        return 50.0
 
     changes = [
         values[i] - values[i - 1]
         for i in range(1, len(values))
     ]
 
-    gains = [max(x, 0) for x in changes[-length:]]
-    losses = [max(-x, 0) for x in changes[-length:]]
+    gains = [max(x, 0.0) for x in changes[-length:]]
+    losses = [max(-x, 0.0) for x in changes[-length:]]
 
     avg_gain = sum(gains) / length
     avg_loss = sum(losses) / length
 
     if avg_loss == 0:
-        return 100 if avg_gain > 0 else 50
+        return 100.0 if avg_gain > 0 else 50.0
 
     rs = avg_gain / avg_loss
-    return 100 - (100 / (1 + rs))
+    return 100.0 - (100.0 / (1.0 + rs))
 
 
 def _analyze(candles):
@@ -87,13 +87,13 @@ def _analyze(candles):
     last = closes[-1]
 
     weights = {
-        "ema": 15,
+        "ema": 20,
         "trend": 10,
         "rsi": 10,
         "macd": 10,
         "momentum": 10,
         "candle": 10,
-        "mean": 10,
+        "mean": 5,
         "breakout": 10,
         "structure": 10,
         "volatility": 5
@@ -107,6 +107,7 @@ def _analyze(candles):
             votes[direction] += weights[name]
             reasons.append(reason)
 
+    # EMA alignment
     ema_fast = _ema(closes, 9)
     ema_slow = _ema(closes, 21)
 
@@ -116,45 +117,41 @@ def _analyze(candles):
         elif ema_fast < ema_slow and last < ema_fast:
             vote("ema", "DOWN", "EMA bearish alignment")
 
-    if len(closes) >= 25:
-        old = closes[-25]
-        change = last - old
+    # Trend
+    change = last - closes[-25]
 
-        if change > 0:
-            vote("trend", "UP", "Positive trend slope")
-        elif change < 0:
-            vote("trend", "DOWN", "Negative trend slope")
+    if change > 0:
+        vote("trend", "UP", "Positive trend")
+    elif change < 0:
+        vote("trend", "DOWN", "Negative trend")
 
+    # RSI
     rsi = _rsi(closes)
 
     if 52 <= rsi <= 68:
-        vote("rsi", "UP", "Bullish RSI momentum")
+        vote("rsi", "UP", "Bullish RSI")
     elif 32 <= rsi <= 48:
-        vote("rsi", "DOWN", "Bearish RSI momentum")
+        vote("rsi", "DOWN", "Bearish RSI")
 
+    # MACD direction
     macd_fast = _ema(closes, 12)
     macd_slow = _ema(closes, 26)
 
     if macd_fast is not None and macd_slow is not None:
-        previous_fast = _ema(closes[:-1], 12)
-        previous_slow = _ema(closes[:-1], 26)
+        if macd_fast > macd_slow:
+            vote("macd", "UP", "MACD bullish")
+        elif macd_fast < macd_slow:
+            vote("macd", "DOWN", "MACD bearish")
 
-        if macd_fast > macd_slow and previous_fast <= previous_slow:
-            vote("macd", "UP", "MACD bullish crossover")
-        elif macd_fast < macd_slow and previous_fast >= previous_slow:
-            vote("macd", "DOWN", "MACD bearish crossover")
-        elif macd_fast > macd_slow and last > closes[-2]:
-            vote("macd", "UP", "MACD bullish momentum")
-        elif macd_fast < macd_slow and last < closes[-2]:
-            vote("macd", "DOWN", "MACD bearish momentum")
-
-    momentum = closes[-1] - closes[-6]
+    # Momentum
+    momentum = last - closes[-6]
 
     if momentum > 0:
-        vote("momentum", "UP", "Positive price momentum")
+        vote("momentum", "UP", "Positive momentum")
     elif momentum < 0:
-        vote("momentum", "DOWN", "Negative price momentum")
+        vote("momentum", "DOWN", "Negative momentum")
 
+    # Latest candle
     candle = candles[-1]
     body = candle["close"] - candle["open"]
     candle_range = candle["high"] - candle["low"]
@@ -167,25 +164,29 @@ def _analyze(candles):
         elif body < 0 and body_ratio >= 0.65:
             vote("candle", "DOWN", "Strong bearish candle")
 
+    # Mean
     mean = sum(closes[-20:]) / 20
 
     if last > mean:
-        vote("mean", "UP", "Price above recent average")
+        vote("mean", "UP", "Above recent average")
     elif last < mean:
-        vote("mean", "DOWN", "Price below recent average")
+        vote("mean", "DOWN", "Below recent average")
 
+    # Breakout
     previous_high = max(highs[-21:-1])
     previous_low = min(lows[-21:-1])
 
     if last > previous_high:
-        vote("breakout", "UP", "Recent high breakout")
+        vote("breakout", "UP", "High breakout")
     elif last < previous_low:
-        vote("breakout", "DOWN", "Recent low breakout")
+        vote("breakout", "DOWN", "Low breakout")
 
+    # Market structure
     higher_lows = all(
         lows[i] >= lows[i - 1]
         for i in range(-4, 0)
     )
+
     lower_highs = all(
         highs[i] <= highs[i - 1]
         for i in range(-4, 0)
@@ -196,6 +197,7 @@ def _analyze(candles):
     elif lower_highs:
         vote("structure", "DOWN", "Lower-high structure")
 
+    # Volatility filter
     ranges = [
         highs[i] - lows[i]
         for i in range(-14, 0)
@@ -204,13 +206,12 @@ def _analyze(candles):
     avg_range = sum(ranges) / len(ranges)
 
     if avg_range <= 0:
-        return "WAIT", 0, "Market range too small", {}
+        return "WAIT", 0, "Market range too small", votes
 
     recent_range = sum(ranges[-5:]) / 5
 
-    # Volatility is a quality filter, not a directional vote.
     if recent_range < avg_range * 0.35:
-        return "WAIT", 0, "Market volatility too low", votes
+        return "WAIT", 0, "Volatility too low", votes
 
     if recent_range > avg_range * 2.8:
         return "WAIT", 0, "Abnormally high volatility", votes
@@ -220,7 +221,10 @@ def _analyze(candles):
     up_score = round(votes["UP"] / total_weight * 100)
     down_score = round(votes["DOWN"] / total_weight * 100)
 
-    if up_score >= down_score:
+    if up_score == down_score:
+        return "WAIT", max(up_score, down_score), "No clear direction", votes
+
+    if up_score > down_score:
         direction = "UP"
         score = up_score
         opposing = votes["DOWN"]
@@ -230,29 +234,15 @@ def _analyze(candles):
         opposing = votes["UP"]
 
     if score < MIN_SCORE:
-        return (
-            "WAIT", score,
-            "Quality filter: directional score below 80",
-            votes
-        )
+        return "WAIT", score, "Quality filter: directional score below 80", votes
 
-    if opposing >= 25:
-        return (
-            "WAIT", score,
-            "Conflicting indicator agreement",
-            votes
-        )
+    if opposing >= 20:
+        return "WAIT", score, "Conflicting indicator agreement", votes
 
     if len(reasons) < 6:
-        return (
-            "WAIT", score,
-            "Insufficient independent confirmations",
-            votes
-        )
+        return "WAIT", score, "Insufficient confirmations", votes
 
-    reason = "; ".join(reasons[:6])
-
-    return direction, score, reason, votes
+    return direction, score, "; ".join(reasons[:6]), votes
 
 
 def analyze_pair(asset, feed, period=60):
@@ -332,7 +322,7 @@ def scan_all(
     return {
         "results": results,
         "scanned": len(results),
-        "up": sum(1 for x in results if x["signal"] == "UP"),
-        "down": sum(1 for x in results if x["signal"] == "DOWN"),
-        "waiting": sum(1 for x in results if x["signal"] == "WAIT")
+        "up": sum(x["signal"] == "UP" for x in results),
+        "down": sum(x["signal"] == "DOWN" for x in results),
+        "waiting": sum(x["signal"] == "WAIT" for x in results)
     }
