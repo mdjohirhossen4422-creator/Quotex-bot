@@ -6,6 +6,10 @@ import requests
 
 log = logging.getLogger("OTCFeed")
 
+BASE_URL = "https://otcfeed.com"
+PERIOD = 60
+TIMEFRAME = "1m"
+
 SYMBOLS = [
     "AUDCHF_otc",
     "USDBDT_otc",
@@ -14,129 +18,184 @@ SYMBOLS = [
     "USDJPY_otc",
 ]
 
-BASE_URL = os.getenv(
-    "OTCFEED_BASE_URL",
-    "https://otcfeed.com"
-).rstrip("/")
-
-API_KEY = os.getenv(
-    "OTCFEED_API_KEY", ""
-).strip()
-
 POLL_SECONDS = max(
-    900, int(os.getenv("OTCFEED_POLL_SECONDS", "900"))
+    60, int(os.getenv("OTCFEED_POLL_SECONDS", "900"))
 )
 
 
 class MultiFeed:
     def __init__(self, assets=None, periods=None, store=None):
         self.assets = assets or SYMBOLS
-        self.periods = periods or [60]
+        self.periods = periods or [PERIOD]
         self.store = store
+
         self.running = False
         self.thread = None
         self.status = "NOT_STARTED"
         self.last_error = ""
         self.last_request = None
         self.last_update = None
+        self.last_saved = 0
+
         self.lock = threading.RLock()
         self.session = requests.Session()
 
+    def _key(self):
+        # Use one authorized key. Do not rotate free keys
+        # to bypass provider limits.
+        return os.getenv("OTCFEED_API_KEY", "").strip()
+
     def fetch(self, symbol):
-        if not API_KEY:
-            raise RuntimeError("OTCFEED_API_KEY missing")
+        key = self._key()
+
+        if not key:
+            raise RuntimeError(
+                "OTCFEED_API_KEY is missing in Render Environment"
+            )
 
         response = self.session.get(
             BASE_URL + "/v1/candles",
-            headers={
-                "Authorization": f"Bearer {API_KEY}"
-            },
             params={
                 "symbol": symbol,
-                "tf": "1m",
+                "tf": TIMEFRAME,
                 "limit": 200
             },
-            timeout=30
+            headers={
+                "Authorization": "Bearer " + key,
+                "Accept": "application/json"
+            },
+            timeout=25
         )
 
         self.last_request = int(time.time())
 
-        if response.status_code == 429:
+        try:
+            data = response.json()
+        except ValueError:
+            data = {}
+
+        if response.status_code == 401:
             raise RuntimeError(
-                "OTCFeed daily rate limit reached"
+                "401 Unauthorized: API key is invalid or revoked. "
+                "Replace the key in OTCFeed Account and Render."
             )
 
-        response.raise_for_status()
-        payload = response.json()
+        if response.status_code == 403:
+            raise RuntimeError(
+                "403 Forbidden: this endpoint is not available "
+                "for the current API plan."
+            )
 
-        rows = payload.get("candles", [])
+        if response.status_code == 429:
+            raise RuntimeError(
+                "429 Rate limit: OTCFeed request limit reached. "
+                "Wait for the provider reset."
+            )
+
+        if not response.ok:
+            message = data.get("error", response.text[:200])
+            raise RuntimeError(
+                f"OTCFeed HTTP {response.status_code}: {message}"
+            )
+
+        if data.get("ok") is not True:
+            raise RuntimeError(
+                "OTCFeed response error: " +
+                str(data.get("error", "Unknown API response"))
+            )
+
+        rows = data.get("candles")
 
         if not isinstance(rows, list):
             raise RuntimeError(
-                "Unexpected OTCFeed candle response"
+                "Invalid API response: candles list missing"
             )
 
         saved = 0
 
         for row in rows:
-            timestamp = row.get(
-                "time", row.get("timestamp")
-            )
-
-            if timestamp is None:
+            if not isinstance(row, dict):
                 continue
 
-            timestamp = int(timestamp)
-
-            if timestamp > 10_000_000_000:
-                timestamp //= 1000
-
-            if not row.get("complete", True):
+            if row.get("complete") is not True:
                 continue
 
-            ok = self.store.add_candle(
-                symbol=symbol,
-                timestamp=timestamp,
-                open=row.get("open"),
-                high=row.get("high"),
-                low=row.get("low"),
-                close=row.get("close"),
-                volume=row.get("volume", 0),
-                complete=True
-            )
+            try:
+                timestamp = int(row["time"])
 
-            saved += int(ok)
+                if timestamp > 10_000_000_000:
+                    timestamp //= 1000
+
+                # Reject future or implausibly old timestamps.
+                if timestamp > int(time.time()) + 60:
+                    continue
+
+                if self.store.add_candle(
+                    symbol=symbol,
+                    timestamp=timestamp,
+                    open=row["open"],
+                    high=row["high"],
+                    low=row["low"],
+                    close=row["close"],
+                    volume=row.get("volume", 0),
+                    complete=True
+                ):
+                    saved += 1
+
+            except (KeyError, TypeError, ValueError):
+                log.warning(
+                    "Invalid candle row received for %s", symbol
+                )
 
         return saved
 
     def scan_once(self):
         total = 0
+        errors = []
 
         for symbol in self.assets:
             try:
-                total += self.fetch(symbol)
+                saved = self.fetch(symbol)
+                total += saved
+                log.info(
+                    "Candle fetch successful: %s saved=%s",
+                    symbol, saved
+                )
 
             except Exception as exc:
-                self.last_error = str(exc)
-                self.status = (
-                    "RATE_LIMITED"
-                    if "limit" in str(exc).lower()
-                    else "ERROR"
-                )
-                log.exception("Fetch failed: %s", symbol)
+                message = f"{symbol}: {exc}"
+                errors.append(message)
+                log.error("Candle fetch failed: %s", message)
 
-                if self.status == "RATE_LIMITED":
+                # Authentication and rate-limit errors affect
+                # the whole account, so stop the batch.
+                if "401" in str(exc) or "429" in str(exc):
                     break
 
-        if not self.last_error:
-            self.status = "CONNECTED"
+        with self.lock:
+            self.last_saved = total
+            self.last_update = int(time.time())
 
-        self.last_update = int(time.time())
+            if errors:
+                self.last_error = " | ".join(errors)
+                if "401" in self.last_error:
+                    self.status = "AUTH_ERROR"
+                elif "429" in self.last_error:
+                    self.status = "RATE_LIMITED"
+                else:
+                    self.status = "ERROR"
+            else:
+                self.last_error = ""
+                self.status = "CONNECTED"
+
         return total
 
-    def worker(self):
+    def _worker(self):
         while self.running:
-            self.scan_once()
+            try:
+                self.scan_once()
+            except Exception:
+                log.exception("Feed worker failed")
 
             for _ in range(POLL_SECONDS):
                 if not self.running:
@@ -149,8 +208,9 @@ class MultiFeed:
 
         self.running = True
         self.thread = threading.Thread(
-            target=self.worker,
-            daemon=True
+            target=self._worker,
+            daemon=True,
+            name="otcfeed-worker"
         )
         self.thread.start()
 
@@ -158,9 +218,12 @@ class MultiFeed:
         self.running = False
 
     def state(self):
-        return {
-            "status": self.status,
-            "error": self.last_error,
-            "last_request": self.last_request,
-            "last_update": self.last_update
-        }
+        with self.lock:
+            return {
+                "status": self.status,
+                "last_error": self.last_error,
+                "last_request": self.last_request,
+                "last_update": self.last_update,
+                "last_saved": self.last_saved,
+                "poll_seconds": POLL_SECONDS
+            }
