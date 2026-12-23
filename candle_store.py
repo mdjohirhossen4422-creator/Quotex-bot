@@ -1,7 +1,6 @@
 import os
 import sqlite3
 import threading
-import math
 import logging
 from pathlib import Path
 
@@ -10,218 +9,231 @@ log = logging.getLogger("CandleStore")
 
 class CandleStore:
     def __init__(self, path=None):
-        self.path = str(path or os.getenv("CANDLE_DB", "data/candles.db"))
+        self.path = str(
+            path or os.getenv("CANDLE_DB", "data/candles.db")
+        )
+
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+
         self._init_db()
 
     def _connect(self):
-        db = sqlite3.connect(
+        conn = sqlite3.connect(
             self.path,
             timeout=30,
             check_same_thread=False
         )
-        db.execute("PRAGMA busy_timeout=30000")
-        return db
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        return conn
 
     def _init_db(self):
         with self.lock:
-            db = self._connect()
-            try:
-                db.execute("PRAGMA journal_mode=WAL")
-                db.execute("""
+            with self._connect() as conn:
+                conn.execute("""
                     CREATE TABLE IF NOT EXISTS candles (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
                         symbol TEXT NOT NULL,
-                        period INTEGER NOT NULL,
                         timestamp INTEGER NOT NULL,
+                        period INTEGER NOT NULL DEFAULT 60,
                         open REAL NOT NULL,
                         high REAL NOT NULL,
                         low REAL NOT NULL,
                         close REAL NOT NULL,
-                        PRIMARY KEY(symbol, period, timestamp)
+                        UNIQUE(symbol, timestamp, period)
                     )
                 """)
-                db.execute("""
-                    CREATE INDEX IF NOT EXISTS idx_candles_symbol
+
+                conn.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_candles_lookup
                     ON candles(symbol, period, timestamp)
                 """)
-                db.execute("""
-                    CREATE TABLE IF NOT EXISTS ticks (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        symbol TEXT,
-                        timestamp INTEGER
-                    )
-                """)
-                db.commit()
-            finally:
-                db.close()
 
-    def _normalize_candle(self, candle):
-        if isinstance(candle, dict):
-            ts = candle.get("timestamp", candle.get("time", candle.get("t")))
-            op = candle.get("open", candle.get("o"))
-            hi = candle.get("high", candle.get("h"))
-            lo = candle.get("low", candle.get("l"))
-            cl = candle.get("close", candle.get("c"))
-        else:
-            if not isinstance(candle, (list, tuple)) or len(candle) < 5:
-                return None
-            ts, op, cl, hi, lo = candle[:5]
+                conn.commit()
 
-        if any(v is None for v in (ts, op, hi, lo, cl)):
-            return None
-
+    def add_candle(
+        self,
+        symbol,
+        timestamp,
+        open,
+        high,
+        low,
+        close,
+        period=60
+    ):
         try:
-            ts = int(float(ts))
-            if ts > 10_000_000_000:
-                ts //= 1000
-            op, hi, lo, cl = map(float, (op, hi, lo, cl))
-        except (ValueError, TypeError, OverflowError):
-            return None
+            values = (
+                str(symbol),
+                int(float(timestamp)),
+                int(period),
+                float(open),
+                float(high),
+                float(low),
+                float(close)
+            )
 
-        if not all(math.isfinite(v) for v in (op, hi, lo, cl)):
-            return None
-
-        if hi < lo or hi < max(op, cl) or lo > min(op, cl) or ts <= 0:
-            return None
-
-        return ts, op, hi, lo, cl
-
-    def save_candle(self, asset, period=60, candle=None):
-        try:
-            if candle is None:
-                candle = period
-                period = 60
-
-            symbol = str(asset).strip()
-            period = int(period)
-
-            if not symbol or period <= 0:
+            if values[1] <= 0:
                 return False
 
-            values = self._normalize_candle(candle)
-            if values is None:
-                log.warning("Invalid candle ignored: %s", symbol)
+            if min(values[3:]) <= 0:
                 return False
 
-            ts, op, hi, lo, cl = values
+            if values[3] < values[4] or values[3] < values[5]:
+                return False
+
+            if values[4] > values[5]:
+                return False
 
             with self.lock:
-                db = self._connect()
-                try:
-                    db.execute("""
+                with self._connect() as conn:
+                    conn.execute("""
                         INSERT INTO candles (
-                            symbol, period, timestamp,
+                            symbol, timestamp, period,
                             open, high, low, close
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(symbol, period, timestamp)
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(symbol, timestamp, period)
                         DO UPDATE SET
                             open=excluded.open,
                             high=excluded.high,
                             low=excluded.low,
                             close=excluded.close
-                    """, (symbol, period, ts, op, hi, lo, cl))
-                    db.commit()
-                    return True
-                finally:
-                    db.close()
+                    """, values)
+                    conn.commit()
+
+            return True
 
         except Exception:
-            log.exception("Candle save failed: %s", asset)
+            log.exception("Candle save failed: %s", symbol)
             return False
 
-    def add_candle(self, asset, *args):
-        if len(args) == 1:
-            return self.save_candle(asset, 60, args[0])
-        if len(args) == 2:
-            return self.save_candle(asset, args[0], args[1])
-        if len(args) == 5:
-            ts, op, hi, lo, cl = args
-            return self.save_candle(asset, 60, {
-                "timestamp": ts,
-                "open": op,
-                "high": hi,
-                "low": lo,
-                "close": cl
-            })
-        raise TypeError("Invalid add_candle arguments")
+    def add_candle_dict(self, symbol, candle, period=60):
+        return self.add_candle(
+            symbol=symbol,
+            timestamp=candle.get(
+                "timestamp",
+                candle.get("time", candle.get("ts"))
+            ),
+            open=candle.get("open", candle.get("o")),
+            high=candle.get("high", candle.get("h")),
+            low=candle.get("low", candle.get("l")),
+            close=candle.get("close", candle.get("c")),
+            period=period
+        )
 
     def get_candles(
         self,
-        asset,
+        symbol,
         period=60,
         limit=200,
-        completed_only=False,
-        **kwargs
+        completed_only=False
     ):
         try:
-            period = int(period)
             limit = max(1, min(int(limit), 5000))
 
-            db = self._connect()
-            try:
-                rows = db.execute("""
-                    SELECT timestamp, open, close, high, low
-                    FROM candles
-                    WHERE symbol=? AND period=?
-                    ORDER BY timestamp DESC
-                    LIMIT ?
-                """, (str(asset), period, limit)).fetchall()
+            with self.lock:
+                with self._connect() as conn:
+                    if completed_only:
+                        rows = conn.execute("""
+                            SELECT timestamp, open, close, high, low
+                            FROM candles
+                            WHERE symbol=? AND period=?
+                              AND timestamp + period <= strftime('%s','now')
+                            ORDER BY timestamp DESC
+                            LIMIT ?
+                        """, (str(symbol), int(period), limit)).fetchall()
+                    else:
+                        rows = conn.execute("""
+                            SELECT timestamp, open, close, high, low
+                            FROM candles
+                            WHERE symbol=? AND period=?
+                            ORDER BY timestamp DESC
+                            LIMIT ?
+                        """, (str(symbol), int(period), limit)).fetchall()
 
-                rows = list(reversed(rows))
-
-                if completed_only:
-                    import time
-                    now = int(time.time())
-                    rows = [
-                        row for row in rows
-                        if int(row[0]) + period <= now
-                    ]
-
-                return rows
-            finally:
-                db.close()
+            # Oldest first
+            return [
+                (
+                    row["timestamp"],
+                    row["open"],
+                    row["close"],
+                    row["high"],
+                    row["low"]
+                )
+                for row in reversed(rows)
+            ]
 
         except Exception:
-            log.exception("Candle read failed: %s", asset)
+            log.exception("Candle read failed: %s", symbol)
             return []
 
-    def count(self):
-        db = self._connect()
+    def get_assets(self):
         try:
-            row = db.execute(
-                "SELECT COUNT(*) FROM candles"
-            ).fetchone()
-            return int(row[0] or 0)
-        finally:
-            db.close()
+            with self.lock:
+                with self._connect() as conn:
+                    rows = conn.execute("""
+                        SELECT DISTINCT symbol
+                        FROM candles
+                        ORDER BY symbol
+                    """).fetchall()
 
-    def count_symbol(self, asset, period=60):
-        db = self._connect()
+            return [row["symbol"] for row in rows]
+
+        except Exception:
+            log.exception("Asset listing failed")
+            return []
+
+    def count(self, symbol=None, period=60):
         try:
-            row = db.execute("""
-                SELECT COUNT(*) FROM candles
-                WHERE symbol=? AND period=?
-            """, (str(asset), int(period))).fetchone()
-            return int(row[0] or 0)
-        finally:
-            db.close()
+            with self.lock:
+                with self._connect() as conn:
+                    if symbol:
+                        row = conn.execute("""
+                            SELECT COUNT(*) AS total
+                            FROM candles
+                            WHERE symbol=? AND period=?
+                        """, (str(symbol), int(period))).fetchone()
+                    else:
+                        row = conn.execute("""
+                            SELECT COUNT(*) AS total
+                            FROM candles
+                            WHERE period=?
+                        """, (int(period),)).fetchone()
 
-    def get_symbols(self, period=60):
-        db = self._connect()
+            return int(row["total"])
+
+        except Exception:
+            log.exception("Candle count failed")
+            return 0
+
+    def latest_timestamp(self, symbol, period=60):
         try:
-            rows = db.execute("""
-                SELECT DISTINCT symbol FROM candles
-                WHERE period=?
-                ORDER BY symbol
-            """, (int(period),)).fetchall()
-            return [row[0] for row in rows]
-        finally:
-            db.close()
+            with self.lock:
+                with self._connect() as conn:
+                    row = conn.execute("""
+                        SELECT MAX(timestamp) AS latest
+                        FROM candles
+                        WHERE symbol=? AND period=?
+                    """, (str(symbol), int(period))).fetchone()
 
-    @property
-    def tick_count(self):
-        return 0
+            return row["latest"] if row else None
 
-    def close(self):
-        pass
+        except Exception:
+            log.exception("Latest timestamp failed")
+            return None
+
+    def clear(self, symbol=None, period=60):
+        with self.lock:
+            with self._connect() as conn:
+                if symbol:
+                    conn.execute("""
+                        DELETE FROM candles
+                        WHERE symbol=? AND period=?
+                    """, (str(symbol), int(period)))
+                else:
+                    conn.execute("""
+                        DELETE FROM candles WHERE period=?
+                    """, (int(period),))
+                conn.commit()
