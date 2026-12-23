@@ -2,611 +2,458 @@ import os
 import time
 import logging
 import threading
-
-from flask import Flask, jsonify, render_template_string, request
+from datetime import datetime, timezone
+from flask import Flask, jsonify, request
 
 from candle_store import CandleStore
-from market_qx_candles import MultiFeed, SYMBOLS
+from market_qx_candles import MultiFeed
 from scan import scan_all
 
-# --------------------------------------------------
-# CONFIG
-# --------------------------------------------------
+# ---------------- CONFIG ----------------
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s"
-)
+APP_NAME = "QX QUANT"
+PORT = int(os.getenv("PORT", "10000"))
 
-log = logging.getLogger("QXDashboard")
+SYMBOLS = [
+    "AUDCHF_otc",
+    "USDBDT_otc",
+    "EURUSD_otc",
+    "GBPUSD_otc",
+    "USDJPY_otc",
+]
 
 PERIOD = 60
-SCAN_INTERVAL = 5
+SCAN_INTERVAL = max(15, int(os.getenv("SCAN_INTERVAL", "30")))
+MIN_SCORE = float(os.getenv("MIN_SCORE", "80"))
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO"),
+    format="%(asctime)s %(levelname)s %(message)s"
+)
+log = logging.getLogger("QXDashboard")
 
 app = Flask(__name__)
 
 store = CandleStore()
-feed = MultiFeed(
-    assets=SYMBOLS,
-    periods=[PERIOD],
-    store=store
-)
+feed = MultiFeed(store)
 
-worker_lock = threading.RLock()
-start_lock = threading.Lock()
+lock = threading.RLock()
+worker_started = False
+stop_event = threading.Event()
 
 state = {
-    "connection": "DISCONNECTED",
-    "last_error": "",
+    "connection": "STARTING",
+    "last_error": None,
     "candles": 0,
     "ticks": 0,
+    "signals_generated": 0,
+    "last_scan": None,
+    "busy": False,
     "markets": {},
     "signals": [],
-    "last_scan": 0,
-    "busy": False,
-    "signal_count": 0
+    "signal_count": 0,
+    "worker_status": "STARTING",
 }
 
-# Prevent duplicate signals for the same completed candle
+# Prevent duplicate signal for same candle
 last_signal_candle = {}
 
 
-# --------------------------------------------------
-# HELPERS
-# --------------------------------------------------
+# ---------------- HELPERS ----------------
 
-def get_candle_timestamp(asset):
+def now_text():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def safe_status():
     try:
-        rows = feed.get_candles(
-            asset,
-            period=PERIOD,
-            limit=3,
-            completed_only=True
-        )
-
-        if not rows:
-            return None
-
-        last = rows[-1]
-
-        if isinstance(last, dict):
-            return last.get(
-                "timestamp",
-                last.get("time", last.get("ts"))
-            )
-
-        return last[0]
-
+        if hasattr(feed, "get_status"):
+            result = feed.get_status()
+            if isinstance(result, dict):
+                return result
     except Exception:
-        log.exception("Candle timestamp error: %s", asset)
-        return None
+        log.exception("Feed status read failed")
+
+    return {}
 
 
 def update_feed_state():
-    try:
-        status = feed.get_status()
+    status = safe_status()
 
-        state["connection"] = status.get(
-            "connection", "UNKNOWN"
-        )
+    with lock:
+        connection = status.get("connection") or status.get("status")
 
-        state["last_error"] = status.get(
-            "last_error", ""
-        )
+        if connection:
+            state["connection"] = str(connection).upper()
 
-        state["candles"] = store.count(period=PERIOD)
+        error = status.get("last_error") or status.get("error")
+        if error:
+            state["last_error"] = str(error)
 
-        # OTCFeed is REST candle data, not a live tick feed.
+        try:
+            state["candles"] = int(store.count(period=PERIOD))
+        except Exception:
+            log.exception("Candle count failed")
+
+        # OTCFeed REST data does not provide live ticks.
         state["ticks"] = 0
 
-    except Exception:
-        log.exception("Feed state update failed")
+
+def normalize_result(result):
+    if not isinstance(result, dict):
+        return {
+            "signal": "WAIT",
+            "confidence": 0,
+            "reason": "Invalid scanner response",
+            "candles": 0
+        }
+
+    try:
+        score = float(result.get("confidence", 0))
+    except (TypeError, ValueError):
+        score = 0
+
+    signal = str(result.get("signal", "WAIT")).upper()
+
+    if signal not in ("UP", "DOWN"):
+        signal = "WAIT"
+
+    if score < MIN_SCORE:
+        signal = "WAIT"
+
+    result["signal"] = signal
+    result["confidence"] = round(score, 1)
+
+    if signal == "WAIT":
+        result["strength"] = "WAIT"
+
+    return result
 
 
-# --------------------------------------------------
-# SCANNER
-# --------------------------------------------------
+# ---------------- SCANNER ----------------
 
 def run_scan():
-    with worker_lock:
+    with lock:
         if state["busy"]:
-            return
-
+            return False
         state["busy"] = True
 
     try:
-        result = scan_all(
+        output = scan_all(
             assets=SYMBOLS,
             feed=feed,
             period=PERIOD,
-            top=len(SYMBOLS),
-            engine="hybrid",
             include_neutral=True
         )
 
-        if not isinstance(result, dict):
-            raise TypeError("scan_all must return a dictionary")
+        results = output.get("results", [])
 
-        results = result.get("results", [])
-
-        updated = {}
+        clean_results = []
+        new_signals = []
 
         for item in results:
-            if not isinstance(item, dict):
+            item = normalize_result(dict(item))
+            asset = item.get("asset", "UNKNOWN")
+
+            clean_results.append(item)
+
+            if item["signal"] not in ("UP", "DOWN"):
                 continue
 
-            asset = item.get("asset")
+            candle_time = item.get("candle_timestamp")
 
-            if not asset:
+            if candle_time is None:
                 continue
 
-            signal = str(item.get("signal", "WAIT")).upper()
+            with lock:
+                previous_time = last_signal_candle.get(asset)
 
-            if signal not in ("UP", "DOWN"):
-                signal = "WAIT"
+                if previous_time == candle_time:
+                    continue
 
-            try:
-                confidence = float(item.get("confidence", 0))
-            except (TypeError, ValueError):
-                confidence = 0
+                last_signal_candle[asset] = candle_time
 
-            if signal in ("UP", "DOWN") and confidence < 80:
-                signal = "WAIT"
+                signal_record = {
+                    "asset": asset,
+                    "signal": item["signal"],
+                    "confidence": item["confidence"],
+                    "strength": item.get("strength", "NORMAL"),
+                    "reason": item.get("reason", ""),
+                    "candle_timestamp": candle_time,
+                    "time": now_text()
+                }
 
-            item["signal"] = signal
-            item["confidence"] = round(confidence, 1)
+                new_signals.append(signal_record)
+                state["signals"].insert(0, signal_record)
 
-            updated[asset] = item
+                # Keep memory usage bounded
+                state["signals"] = state["signals"][:100]
 
-            if signal in ("UP", "DOWN"):
-                candle_ts = item.get("candle_timestamp")
+                state["signals_generated"] += 1
+                state["signal_count"] += 1
 
-                if candle_ts is None:
-                    candle_ts = get_candle_timestamp(asset)
+        with lock:
+            state["markets"] = {
+                item.get("asset", "UNKNOWN"): item
+                for item in clean_results
+            }
+            state["last_scan"] = now_text()
+            state["last_error"] = None
 
-                if candle_ts is not None:
-                    previous = last_signal_candle.get(asset)
+        update_feed_state()
 
-                    if previous != candle_ts:
-                        last_signal_candle[asset] = candle_ts
+        log.info(
+            "Scan complete: total=%s UP=%s DOWN=%s WAIT=%s new=%s",
+            len(clean_results),
+            sum(x["signal"] == "UP" for x in clean_results),
+            sum(x["signal"] == "DOWN" for x in clean_results),
+            sum(x["signal"] == "WAIT" for x in clean_results),
+            len(new_signals)
+        )
 
-                        signal_record = {
-                            "asset": asset,
-                            "signal": signal,
-                            "confidence": round(confidence, 1),
-                            "strength": (
-                                "STRONG"
-                                if confidence >= 90
-                                else "NORMAL"
-                            ),
-                            "timestamp": int(time.time()),
-                            "candle_timestamp": candle_ts
-                        }
+        return True
 
-                        state["signals"].insert(0, signal_record)
-                        state["signals"] = state["signals"][:100]
-                        state["signal_count"] += 1
+    except Exception as exc:
+        with lock:
+            state["last_error"] = str(exc)
 
-        state["markets"] = updated
-        state["last_scan"] = int(time.time())
-
-    except Exception:
-        log.exception("Scanner error")
+        log.exception("Scanner failed")
+        return False
 
     finally:
-        with worker_lock:
+        with lock:
             state["busy"] = False
 
 
-# --------------------------------------------------
-# BACKGROUND WORKER
-# --------------------------------------------------
+# ---------------- BACKGROUND WORKER ----------------
 
 def background_worker():
-    log.info("Dashboard background worker started")
+    log.info("QX background worker started")
 
-    while True:
+    while not stop_event.is_set():
         try:
             update_feed_state()
+
+            status = safe_status()
+            connection = str(
+                status.get("connection") or
+                status.get("status") or ""
+            ).upper()
+
+            # Do not repeatedly scan while provider is rate limited.
+            if "RATE_LIMIT" in connection:
+                with lock:
+                    state["connection"] = "RATE_LIMITED"
+                    state["worker_status"] = "WAITING_FOR_API_RESET"
+
+                stop_event.wait(60)
+                continue
+
             run_scan()
 
-        except Exception:
-            # Prints the complete traceback in Render logs
+            with lock:
+                state["worker_status"] = "RUNNING"
+
+        except Exception as exc:
+            with lock:
+                state["last_error"] = str(exc)
+                state["worker_status"] = "ERROR"
+
             log.exception("Background worker error")
 
-        time.sleep(SCAN_INTERVAL)
+        stop_event.wait(SCAN_INTERVAL)
 
+    log.info("QX background worker stopped")
+
+
+# ---------------- STARTUP ----------------
 
 def start_workers():
-    with start_lock:
-        if not feed.running:
+    global worker_started
+
+    with lock:
+        if worker_started:
+            return
+        worker_started = True
+
+    try:
+        if hasattr(feed, "start"):
             feed.start()
+        elif hasattr(feed, "connect"):
+            feed.connect()
 
-        if not getattr(app, "_worker_started", False):
-            thread = threading.Thread(
-                target=background_worker,
-                daemon=True,
-                name="QXDashboardWorker"
-            )
-            thread.start()
-            app._worker_started = True
+        log.info("Feed startup requested")
+
+    except Exception as exc:
+        with lock:
+            state["last_error"] = str(exc)
+            state["connection"] = "ERROR"
+
+        log.exception("Feed startup failed")
+
+    thread = threading.Thread(
+        target=background_worker,
+        name="QXBackgroundWorker",
+        daemon=True
+    )
+    thread.start()
 
 
-# --------------------------------------------------
-# API
-# --------------------------------------------------
+# ---------------- API ----------------
+
+@app.route("/health")
+def health():
+    return jsonify({
+        "ok": True,
+        "app": APP_NAME,
+        "time": now_text()
+    })
+
 
 @app.route("/api/state")
 def api_state():
     update_feed_state()
 
-    return jsonify({
-        **state,
-        "catalogue": SYMBOLS,
-        "api_keys": {
-            "OTCFEED_API_KEY": bool(
-                os.getenv("OTCFEED_API_KEY")
-            ),
-            "GEMINI_API_KEY": bool(
-                os.getenv("GEMINI_API_KEY")
-            ),
-            "GROQ_API_KEY": bool(
-                os.getenv("GROQ_API_KEY")
-            ),
-            "MISTRAL_API_KEY": bool(
-                os.getenv("MISTRAL_API_KEY")
-            ),
-            "OPENROUTER_API_KEY": bool(
-                os.getenv("OPENROUTER_API_KEY")
-            )
-        }
-    })
-
-
-@app.route("/api/candles")
-def api_candles():
-    symbol = request.args.get(
-        "symbol",
-        SYMBOLS[0]
-    )
-
-    try:
-        limit = int(request.args.get("limit", 100))
-    except ValueError:
-        limit = 100
-
-    if symbol not in SYMBOLS:
-        return jsonify({"error": "Unknown symbol"}), 400
-
-    limit = max(1, min(limit, 500))
-
-    rows = feed.get_candles(
-        symbol,
-        period=PERIOD,
-        limit=limit,
-        completed_only=False
-    )
-
-    candles = []
-
-    for row in rows:
-        if isinstance(row, dict):
-            candles.append(row)
-        else:
-            candles.append({
-                "timestamp": row[0],
-                "open": row[1],
-                "close": row[2],
-                "high": row[3],
-                "low": row[4]
-            })
-
-    return jsonify({
-        "symbol": symbol,
-        "candles": candles,
-        "count": len(candles)
-    })
+    with lock:
+        return jsonify({
+            **state,
+            "catalogue": SYMBOLS,
+            "minimum_score": MIN_SCORE,
+            "period": PERIOD,
+            "signal_limit": "UNLIMITED",
+            "auto_trading": False
+        })
 
 
 @app.route("/api/scan", methods=["GET", "POST"])
 def api_scan():
-    run_scan()
+    success = run_scan()
 
-    return jsonify({
-        "success": True,
-        "markets": state["markets"],
-        "signals": state["signals"][:20]
-    })
-
-
-@app.route("/health")
-def health():
-    return jsonify({"status": "ok"})
+    with lock:
+        return jsonify({
+            "ok": success,
+            "busy": state["busy"],
+            "markets": state["markets"],
+            "last_scan": state["last_scan"],
+            "error": state["last_error"]
+        })
 
 
-# --------------------------------------------------
-# DASHBOARD UI
-# --------------------------------------------------
+@app.route("/api/candles")
+def api_candles():
+    symbol = request.args.get("symbol", SYMBOLS[0])
 
-HTML = """
-<!DOCTYPE html>
-<html>
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>QX QUANT PREMIUM</title>
+    if symbol not in SYMBOLS:
+        return jsonify({"error": "Unknown symbol"}), 400
 
-<style>
-* { box-sizing:border-box; }
+    try:
+        limit = min(500, max(1, int(request.args.get("limit", 100))))
 
-body {
-    margin:0;
-    padding:16px;
-    background:#080d18;
-    color:#eef3ff;
-    font-family:Arial,sans-serif;
-}
+        rows = feed.get_candles(
+            symbol,
+            period=PERIOD,
+            limit=limit,
+            completed_only=True
+        )
 
-.container {
-    max-width:850px;
-    margin:auto;
-}
+        return jsonify({
+            "symbol": symbol,
+            "candles": rows or [],
+            "count": len(rows or [])
+        })
 
-.header {
-    text-align:center;
-    padding:20px 10px;
-    border:1px solid #26344f;
-    border-radius:16px;
-    background:#101a2b;
-    margin-bottom:15px;
-}
-
-.header h1 {
-    margin:0;
-    font-size:25px;
-    letter-spacing:2px;
-}
-
-.header p {
-    color:#8fa5c9;
-    font-size:12px;
-    letter-spacing:2px;
-}
-
-.status {
-    background:#111c2e;
-    border:1px solid #26344f;
-    border-radius:12px;
-    padding:13px;
-    margin-bottom:15px;
-    font-size:13px;
-    line-height:1.8;
-}
-
-button {
-    width:100%;
-    padding:16px;
-    border:0;
-    border-radius:12px;
-    background:#1769e0;
-    color:white;
-    font-weight:bold;
-    font-size:16px;
-    margin-bottom:16px;
-}
-
-.market {
-    background:#111c2e;
-    border:1px solid #26344f;
-    border-radius:14px;
-    padding:17px;
-    margin-bottom:12px;
-}
-
-.market h3 {
-    margin:0 0 12px;
-    font-size:17px;
-}
-
-.signal {
-    font-size:27px;
-    font-weight:bold;
-    margin:8px 0;
-}
-
-.up { color:#20d99a; }
-.down { color:#ff6578; }
-.wait { color:#ffc65a; }
-
-.meta {
-    color:#a4b4ce;
-    font-size:13px;
-    line-height:1.8;
-}
-
-.history {
-    background:#111c2e;
-    border:1px solid #26344f;
-    border-radius:14px;
-    padding:15px;
-    margin-top:15px;
-}
-
-.history-item {
-    padding:10px 0;
-    border-bottom:1px solid #29354b;
-    font-size:13px;
-}
-
-.small {
-    color:#8294b3;
-    font-size:11px;
-    text-align:center;
-    margin:18px 0;
-}
-</style>
-</head>
-
-<body>
-<div class="container">
-
-<div class="header">
-    <h1>QX QUANT</h1>
-    <p>PREMIUM AI SIGNAL CENTER</p>
-    <b>M1 OTC SIGNAL ONLY • NO AUTO TRADING</b>
-</div>
-
-<div class="status">
-    Connection: <b id="connection">LOADING</b><br>
-    Total Candles: <b id="candles">0</b><br>
-    Live Ticks: <b id="ticks">0</b><br>
-    Signals Generated: <b id="signalcount">0</b><br>
-    Last Scan: <b id="lastscan">--</b>
-    <div id="error"></div>
-</div>
-
-<button onclick="manualScan()">START / GENERATE SIGNAL</button>
-
-<div id="markets"></div>
-
-<div class="history">
-    <h3>RECENT SIGNALS</h3>
-    <div id="history">No signals yet</div>
-</div>
-
-<div class="small">
-    SIGNAL ONLY • NO BROKER LOGIN • NO AUTO TRADING
-</div>
-
-</div>
-
-<script>
-function esc(value) {
-    return String(value ?? "").replace(/[&<>"']/g, c => ({
-        "&":"&amp;",
-        "<":"&lt;",
-        ">":"&gt;",
-        '"':"&quot;",
-        "'":"&#39;"
-    })[c]);
-}
-
-function signalClass(signal) {
-    if (signal === "UP") return "up";
-    if (signal === "DOWN") return "down";
-    return "wait";
-}
-
-async function refresh() {
-    try {
-        const response = await fetch("/api/state");
-        const data = await response.json();
-
-        document.getElementById("connection").textContent =
-            data.connection || "UNKNOWN";
-
-        document.getElementById("candles").textContent =
-            data.candles ?? 0;
-
-        document.getElementById("ticks").textContent =
-            data.ticks ?? 0;
-
-        document.getElementById("signalcount").textContent =
-            data.signal_count ?? 0;
-
-        document.getElementById("lastscan").textContent =
-            data.last_scan
-                ? new Date(data.last_scan * 1000).toLocaleTimeString()
-                : "--";
-
-        document.getElementById("error").textContent =
-            data.last_error || "";
-
-        const markets = data.markets || {};
-
-        document.getElementById("markets").innerHTML =
-            (data.catalogue || []).map(symbol => {
-                const item = markets[symbol] || {};
-                const signal = item.signal || "WAIT";
-                const confidence = item.confidence ?? 0;
-
-                return `
-                <div class="market">
-                    <h3>${esc(symbol)}</h3>
-                    <div class="signal ${signalClass(signal)}">
-                        ${esc(signal)}
-                    </div>
-                    <div class="meta">
-                        Confidence: ${esc(confidence)}%<br>
-                        Candles: ${esc(item.candles ?? 0)}<br>
-                        Reason: ${esc(item.reason || "Waiting for analysis")}
-                    </div>
-                </div>`;
-            }).join("");
-
-        const history = data.signals || [];
-
-        document.getElementById("history").innerHTML =
-            history.length
-            ? history.map(item => `
-                <div class="history-item">
-                    <b>${esc(item.asset)}</b> —
-                    <span class="${signalClass(item.signal)}">
-                        ${esc(item.signal)}
-                    </span>
-                    ${esc(item.confidence)}%
-                    <br>
-                    <span class="meta">
-                        ${new Date(item.timestamp * 1000).toLocaleString()}
-                    </span>
-                </div>
-            `).join("")
-            : "No signals yet";
-
-    } catch (error) {
-        document.getElementById("connection").textContent = "ERROR";
-    }
-}
-
-async function manualScan() {
-    const button = document.querySelector("button");
-    button.disabled = true;
-    button.textContent = "ANALYZING...";
-
-    try {
-        await fetch("/api/scan", {method:"POST"});
-        await refresh();
-    } finally {
-        button.disabled = false;
-        button.textContent = "START / GENERATE SIGNAL";
-    }
-}
-
-refresh();
-setInterval(refresh, 5000);
-</script>
-</body>
-</html>
-"""
+    except Exception as exc:
+        log.exception("Candle API failed")
+        return jsonify({
+            "symbol": symbol,
+            "candles": [],
+            "count": 0,
+            "error": str(exc)
+        }), 500
 
 
 @app.route("/")
-def dashboard():
-    return render_template_string(HTML)
+def index():
+    return """
+    <!doctype html>
+    <html>
+    <head>
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      <title>QX QUANT</title>
+      <style>
+        body{margin:0;background:#080d18;color:#eef3ff;
+        font-family:Arial,sans-serif;padding:18px}
+        .wrap{max-width:850px;margin:auto}
+        h1{color:#65d9ff;text-align:center}
+        .sub{text-align:center;color:#91a3bd}
+        .panel,.market{background:#111b2c;border:1px solid #263750;
+        border-radius:13px;padding:15px;margin:12px 0}
+        .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
+        .signal{font-size:27px;font-weight:bold;margin:10px 0}
+        .up{color:#25e59b}.down{color:#ff637b}.wait{color:#f5c75e}
+        button{width:100%;padding:15px;border:0;border-radius:10px;
+        background:#087fc2;color:white;font-weight:bold;font-size:16px}
+        small{color:#9aabc3}
+      </style>
+    </head>
+    <body>
+    <div class="wrap">
+      <h1>QX QUANT</h1>
+      <div class="sub">PREMIUM AI SIGNAL CENTER · M1 OTC</div>
+      <div class="panel" id="status">Connecting...</div>
+      <button onclick="scanNow()">START / GENERATE SIGNAL</button>
+      <h3>MARKET SIGNALS</h3>
+      <div class="grid" id="markets"></div>
+      <h3>RECENT SIGNALS</h3>
+      <div class="panel" id="history">No signals yet</div>
+      <small>Signal only · No auto trading · Signals are not guaranteed profits.</small>
+    </div>
+    <script>
+    async function refresh(){
+      try{
+        const r=await fetch('/api/state');
+        const d=await r.json();
+        document.getElementById('status').innerHTML=
+          'Connection: '+d.connection+
+          '<br>Total Candles: '+d.candles+
+          '<br>Live Ticks: '+d.ticks+
+          '<br>Signals Generated: '+d.signals_generated+
+          '<br>Last Scan: '+(d.last_scan||'Waiting')+
+          (d.last_error?'<br>Error: '+d.last_error:'');
+        let html='';
+        for(const [name,m] of Object.entries(d.markets||{})){
+          let s=m.signal||'WAIT';
+          let cls=s==='UP'?'up':s==='DOWN'?'down':'wait';
+          html+='<div class="market"><b>'+name+'</b>'+
+            '<div class="signal '+cls+'">'+s+'</div>'+
+            'Confidence: '+(m.confidence||0)+'%<br>'+
+            'Candles: '+(m.candles||0)+'<br>'+
+            '<small>'+(m.reason||'Waiting for data')+'</small></div>';
+        }
+        document.getElementById('markets').innerHTML=html||'Waiting for candles...';
+        let history='';
+        for(const x of (d.signals||[]).slice(0,20)){
+          history+='<p><b>'+x.asset+'</b> · '+x.signal+
+            ' · '+x.confidence+'% · '+x.time+'</p>';
+        }
+        document.getElementById('history').innerHTML=history||'No confirmed signals yet';
+      }catch(e){
+        document.getElementById('status').textContent='Dashboard connection error';
+      }
+    }
+    async function scanNow(){
+      await fetch('/api/scan',{method:'POST'});
+      refresh();
+    }
+    refresh();
+    setInterval(refresh,5000);
+    </script>
+    </body></html>
+    """
 
 
-# --------------------------------------------------
-# START
-# --------------------------------------------------
+# ---------------- MAIN ----------------
 
 if __name__ == "__main__":
     start_workers()
-
-    port = int(os.getenv("PORT", "10000"))
-
-    app.run(
-        host="0.0.0.0",
-        port=port,
-        debug=False,
-        use_reloader=False
-    )
+    app.run(host="0.0.0.0", port=PORT, threaded=True)
