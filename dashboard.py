@@ -1,13 +1,22 @@
 import os
 import time
+import logging
 import threading
-from flask import Flask, jsonify, render_template_string
+
+from flask import Flask, jsonify, render_template_string, request
 
 from candle_store import CandleStore
 from market_qx_candles import MultiFeed, SYMBOLS
 from scan import analyze_pair
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s"
+)
+
+log = logging.getLogger("QX")
 app = Flask(__name__)
+
 store = CandleStore()
 feed = MultiFeed(
     assets=SYMBOLS,
@@ -24,8 +33,9 @@ HTML = """
 <html>
 <head>
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QX QUANT</title>
+<title>QX QUANT - M1 OTC</title>
 <style>
+*{box-sizing:border-box}
 body{margin:0;background:#080d18;color:#eaf1ff;font-family:Arial}
 main{max-width:900px;margin:auto;padding:18px}
 h1{text-align:center;color:#51d6ff}
@@ -50,27 +60,37 @@ small{color:#a2b4cf}
 </main>
 <script>
 async function refresh(){
- const r=await fetch('/api/state');
- const d=await r.json();
- document.getElementById('status').innerHTML=
- 'Connection: '+d.connection+'<br>'+
- 'Total Candles: '+d.total_candles+'<br>'+
- 'Live Ticks: 0<br>'+
- 'Signals Generated: '+d.signals_generated+
- (d.error?'<br>Error: '+d.error:'');
- let html='';
- for(const [symbol,s] of Object.entries(d.signals)){
-  html+=`<div class="card"><h3>${symbol}</h3>
-  <div class="signal ${s.signal}">${s.signal}</div>
-  Confidence: ${s.confidence}%<br>
-  Candles: ${s.candles}<br>
-  <small>${s.reason||''}</small></div>`;
+ try{
+  const r=await fetch('/api/state');
+  const d=await r.json();
+
+  document.getElementById('status').innerHTML=
+   'Connection: '+d.connection+'<br>'+
+   'Total Candles: '+d.total_candles+'<br>'+
+   'Live Ticks: 0 (Free API delayed data)<br>'+
+   'Signals Generated: '+d.signals_generated+
+   (d.error?'<br>Error: '+d.error:'');
+
+  let html='';
+  for(const [symbol,s] of Object.entries(d.signals)){
+   html+=`<div class="card"><h3>${symbol}</h3>
+   <div class="signal ${s.signal}">${s.signal}</div>
+   Confidence: ${s.confidence}%<br>
+   Candles: ${s.candles}<br>
+   <small>${s.reason||''}</small></div>`;
+  }
+  document.getElementById('cards').innerHTML=html;
+ }catch(e){
+  document.getElementById('status').innerText='Dashboard API Error: '+e;
  }
- document.getElementById('cards').innerHTML=html;
 }
 async function generate(){
- await fetch('/api/generate',{method:'POST'});
- await refresh();
+ try{
+  await fetch('/api/generate',{method:'POST'});
+  await refresh();
+ }catch(e){
+  alert('Signal request failed: '+e);
+ }
 }
 refresh();
 setInterval(refresh,15000);
@@ -81,39 +101,56 @@ setInterval(refresh,15000);
 
 
 def build_signals():
-    result = {}
+    results = {}
 
     with lock:
         for symbol in SYMBOLS:
-            candles = store.get_candles(
-                symbol, limit=200,
-                completed_only=True
-            )
+            try:
+                candles = store.get_candles(
+                    symbol, limit=200, completed_only=True
+                )
 
-            analysis = analyze_pair(candles)
-            candle_time = analysis.get("candle_timestamp")
+                analysis = analyze_pair(candles)
+                candle_time = analysis.get("candle_timestamp")
 
-            if analysis["signal"] in ("UP", "DOWN"):
-                if candle_time is not None:
-                    if last_signal_candle.get(symbol) == candle_time:
+                if analysis["signal"] in ("UP", "DOWN"):
+                    if candle_time is None:
+                        analysis = {
+                            "signal": "WAIT",
+                            "confidence": 0,
+                            "reason": "Candle timestamp missing"
+                        }
+
+                    elif last_signal_candle.get(symbol) == candle_time:
                         analysis = {
                             "signal": "WAIT",
                             "confidence": analysis["confidence"],
-                            "reason": "Already signalled this candle"
+                            "reason": "Already generated for this candle"
                         }
+
                     else:
                         last_signal_candle[symbol] = candle_time
                         signal_history.append({
                             "symbol": symbol,
                             "signal": analysis["signal"],
                             "confidence": analysis["confidence"],
-                            "time": int(time.time())
+                            "timestamp": int(time.time()),
+                            "candle_timestamp": candle_time
                         })
 
-            analysis["candles"] = len(candles)
-            result[symbol] = analysis
+                analysis["candles"] = len(candles)
+                results[symbol] = analysis
 
-    return result
+            except Exception as exc:
+                log.exception("Candle read failed: %s", symbol)
+                results[symbol] = {
+                    "signal": "WAIT",
+                    "confidence": 0,
+                    "candles": 0,
+                    "reason": "Candle read failed: " + str(exc)
+                }
+
+    return results
 
 
 @app.route("/")
@@ -122,22 +159,28 @@ def home():
 
 
 @app.route("/api/state")
-def state():
-    signals = build_signals()
+def api_state():
+    try:
+        signals = build_signals()
+        feed_state = feed.state()
 
-    return jsonify({
-        "connection": feed.status,
-        "error": feed.last_error,
-        "total_candles": store.count(),
-        "live_ticks": 0,
-        "signals_generated": len(signal_history),
-        "signals": signals,
-        "last_update": feed.last_update
-    })
+        return jsonify({
+            "connection": feed_state["status"],
+            "error": feed_state["last_error"],
+            "total_candles": store.count(),
+            "live_ticks": 0,
+            "signals_generated": len(signal_history),
+            "signals": signals,
+            "last_update": feed_state["last_update"]
+        })
+
+    except Exception as exc:
+        log.exception("Dashboard state failed")
+        return jsonify({"error": str(exc)}), 500
 
 
 @app.route("/api/generate", methods=["POST"])
-def generate():
+def api_generate():
     return jsonify({
         "ok": True,
         "signals": build_signals()
@@ -145,27 +188,40 @@ def generate():
 
 
 @app.route("/api/candles")
-def candles():
-    from flask import request
-
+def api_candles():
     symbol = request.args.get("symbol", SYMBOLS[0])
 
     if symbol not in SYMBOLS:
         return jsonify({"error": "Unknown symbol"}), 400
 
-    limit = min(500, max(
-        1, int(request.args.get("limit", 100))
-    ))
+    try:
+        limit = min(500, max(
+            1, int(request.args.get("limit", 100))
+        ))
+    except ValueError:
+        return jsonify({"error": "Invalid limit"}), 400
 
-    return jsonify({
-        "symbol": symbol,
-        "candles": store.get_candles(symbol, limit)
-    })
+    try:
+        data = store.get_candles(
+            symbol, limit=limit, completed_only=False
+        )
+        return jsonify({
+            "symbol": symbol,
+            "candles": data
+        })
+
+    except Exception as exc:
+        log.exception("Candle read failed: %s", symbol)
+        return jsonify({"error": str(exc)}), 500
 
 
 @app.route("/health")
 def health():
-    return jsonify({"ok": True})
+    return jsonify({
+        "ok": True,
+        "connection": feed.status,
+        "time": int(time.time())
+    })
 
 
 feed.start()
