@@ -33,10 +33,7 @@ def rsi(values, period=7):
     avg_loss = sum(losses) / period
 
     if avg_loss == 0:
-        return 100.0
-
-    if avg_gain == 0:
-        return 0.0
+        return 100.0 if avg_gain > 0 else 50.0
 
     rs = avg_gain / avg_loss
     return 100 - (100 / (1 + rs))
@@ -44,7 +41,18 @@ def rsi(values, period=7):
 
 def analyze_pair(candles):
     candles = sorted(
-        candles, key=lambda x: int(x["timestamp"])
+        candles,
+        key=lambda x: int(x["timestamp"])
+    )
+
+    # Remove duplicate timestamps.
+    unique = {}
+    for candle in candles:
+        unique[int(candle["timestamp"])] = candle
+
+    candles = sorted(
+        unique.values(),
+        key=lambda x: int(x["timestamp"])
     )
 
     if len(candles) < MIN_CANDLES:
@@ -57,37 +65,44 @@ def analyze_pair(candles):
             )
         }
 
-    closes = [float(c["close"]) for c in candles]
+    # Analyze only the latest 35 candles.
+    recent = candles[-MIN_CANDLES:]
 
-    # Do not analyze across a missing M1 candle.
-    for i in range(1, len(candles)):
-        if int(candles[i]["timestamp"]) - int(
-            candles[i - 1]["timestamp"]
-        ) != 60:
+    for i in range(1, len(recent)):
+        gap = (
+            int(recent[i]["timestamp"])
+            - int(recent[i - 1]["timestamp"])
+        )
+
+        if gap != 60:
             return {
                 "signal": "WAIT",
                 "confidence": 0,
-                "reason": "Missing M1 candle in recent history"
+                "reason": "Latest 35 candles have M1 gap"
             }
 
-    last = candles[-1]
-    previous = candles[-2]
+    closes = [float(c["close"]) for c in recent]
+
+    last = recent[-1]
+    previous = recent[-2]
 
     up = 0
     down = 0
     reasons = []
 
-    fast = ema(closes[-30:], 5)
-    slow = ema(closes[-30:], 13)
+    fast = ema(closes, 5)
+    slow = ema(closes, 13)
     current_rsi = rsi(closes)
+
     momentum = closes[-1] - closes[-4]
 
-    if fast > slow:
-        up += 1
-        reasons.append("EMA bullish")
-    elif fast < slow:
-        down += 1
-        reasons.append("EMA bearish")
+    if fast is not None and slow is not None:
+        if fast > slow:
+            up += 1
+            reasons.append("EMA bullish")
+        elif fast < slow:
+            down += 1
+            reasons.append("EMA bearish")
 
     if momentum > 0:
         up += 1
@@ -105,7 +120,8 @@ def analyze_pair(candles):
 
     body = float(last["close"]) - float(last["open"])
     candle_range = max(
-        float(last["high"]) - float(last["low"]), 1e-12
+        float(last["high"]) - float(last["low"]),
+        1e-12
     )
 
     if abs(body) / candle_range >= 0.45:
