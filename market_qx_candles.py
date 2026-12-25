@@ -10,6 +10,7 @@ import requests
 
 log = logging.getLogger("MultiFeed")
 
+
 # ==================================================
 # CONFIGURATION
 # ==================================================
@@ -27,7 +28,8 @@ OTCHARTS_KEY = (
 )
 
 OTCHARTS_VENUE = os.getenv(
-    "OTCHARTS_VENUE", "quotex"
+    "OTCHARTS_VENUE",
+    "quotex"
 ).strip().lower()
 
 PERIOD = 60
@@ -42,7 +44,8 @@ SYMBOLS = [
 ]
 
 PLAN = os.getenv(
-    "OTCFEED_PLAN", "free"
+    "OTCFEED_PLAN",
+    "free"
 ).strip().lower()
 
 
@@ -64,7 +67,7 @@ POLL_SECONDS = get_poll_seconds()
 
 
 # ==================================================
-# ERRORS
+# FEED ERROR
 # ==================================================
 
 class FeedError(RuntimeError):
@@ -103,6 +106,7 @@ class MultiFeed:
 
         self.status = "NOT_STARTED"
         self.last_error = ""
+
         self.last_request = None
         self.last_update = None
         self.last_saved = 0
@@ -112,6 +116,8 @@ class MultiFeed:
         self.live_ticks = 0
 
         self.lock = threading.RLock()
+        self.otcharts_lock = threading.Lock()
+
         self.session = requests.Session()
 
         self.session.headers.update({
@@ -129,20 +135,16 @@ class MultiFeed:
 
         self.symbol_results = {}
 
-        # OTCharts free key:
-        # one-time catalogue + candle download only.
-        # Never poll the free API repeatedly.
         self.otcharts_checked = False
         self.otcharts_status = (
             "KEY_READY" if OTCHARTS_KEY
             else "NO_KEY"
         )
+
         self.otcharts_symbols = []
 
-        self.otcharts_lock = threading.Lock()
-
     # ==================================================
-    # OTCFEED KEYS
+    # LOAD OTCFEED KEYS
     # ==================================================
 
     @staticmethod
@@ -152,21 +154,24 @@ class MultiFeed:
 
         for i in range(1, 5):
             key = os.getenv(
-                f"OTCFEED_API_KEY_{i}", ""
+                f"OTCFEED_API_KEY_{i}",
+                ""
             ).strip()
 
             if key and key not in values:
                 values.append(key)
 
         legacy = os.getenv(
-            "OTCFEED_API_KEY", ""
+            "OTCFEED_API_KEY",
+            ""
         ).strip()
 
         if legacy and legacy not in values:
             values.append(legacy)
 
         extra = os.getenv(
-            "OTCFEED_API_KEYS", ""
+            "OTCFEED_API_KEYS",
+            ""
         )
 
         for key in extra.split(","):
@@ -229,10 +234,32 @@ class MultiFeed:
 
         if isinstance(value, str):
             return value.strip().lower() not in (
-                "false", "0", "no"
+                "false",
+                "0",
+                "no"
             )
 
         return True
+
+    # ==================================================
+    # EXISTING CANDLE CHECK
+    # ==================================================
+
+    def _existing_candles(self, symbol):
+
+        if self.store is None:
+            return 0
+
+        try:
+            return int(
+                self.store.count(symbol)
+            )
+        except Exception:
+            log.exception(
+                "Could not count candles: %s",
+                symbol
+            )
+            return 0
 
     # ==================================================
     # SAVE CANDLE
@@ -266,7 +293,7 @@ class MultiFeed:
             complete=True
         )
 
-        if not result:
+        if result is False:
             raise FeedError(
                 f"Failed to save candle: {symbol}",
                 "STORE_ERROR"
@@ -275,7 +302,7 @@ class MultiFeed:
         return True
 
     # ==================================================
-    # VALIDATE AND SAVE API CANDLES
+    # VALIDATE AND SAVE CANDLES
     # ==================================================
 
     def _save_rows(self, symbol, rows):
@@ -316,12 +343,16 @@ class MultiFeed:
                 h = float(row["high"])
                 l = float(row["low"])
                 c = float(row["close"])
-                v = float(row.get("volume", 0) or 0)
+
+                v = float(
+                    row.get("volume", 0) or 0
+                )
 
                 values = [o, h, l, c, v]
 
                 if not all(
-                    math.isfinite(x) for x in values
+                    math.isfinite(x)
+                    for x in values
                 ):
                     skipped += 1
                     continue
@@ -372,7 +403,7 @@ class MultiFeed:
         return saved
 
     # ==================================================
-    # OTCHARTS ONE-TIME FREE API
+    # OTCHARTS REQUEST
     # ==================================================
 
     def _otcharts_get(self, path, params=None):
@@ -412,41 +443,78 @@ class MultiFeed:
 
         if response.status_code == 401:
             raise FeedError(
-                "OTCharts API key invalid.",
+                "OTCharts API key invalid or account unconfirmed.",
                 "AUTH_ERROR"
             )
 
-        if response.status_code == 403:
+        if response.status_code == 402:
             raise FeedError(
-                "OTCharts plan does not allow this request.",
+                "OTCharts account plan error.",
+                "PLAN_ERROR"
+            )
+
+        if response.status_code == 403:
+            detail = (
+                data.get("error", data)
+                if isinstance(data, dict)
+                else response.text[:500]
+            )
+
+            raise FeedError(
+                f"OTCharts access forbidden: {detail}",
                 "PLAN_ERROR"
             )
 
         if response.status_code == 404:
+            detail = (
+                data.get("error", data)
+                if isinstance(data, dict)
+                else response.text[:500]
+            )
+
             raise FeedError(
-                "OTCharts symbol or endpoint not found.",
+                f"OTCharts symbol or endpoint not found: {detail}",
                 "SYMBOL_ERROR"
             )
 
         if response.status_code == 429:
+            detail = (
+                data.get("error", data)
+                if isinstance(data, dict)
+                else response.text[:500]
+            )
+
             raise FeedError(
-                "OTCharts request quota reached.",
-                "RATE_LIMITED"
+                f"OTCharts quota reached: {detail}",
+                "RATE_LIMITED",
+                3600
             )
 
         if not response.ok:
+            body = (response.text or "")[:500]
+
+            log.error(
+                "OTCharts HTTP %s: %s",
+                response.status_code,
+                body
+            )
+
             raise FeedError(
-                f"OTCharts HTTP {response.status_code}",
+                f"OTCharts HTTP {response.status_code}: {body}",
                 "HTTP_ERROR"
             )
 
         if not isinstance(data, dict):
             raise FeedError(
-                "Invalid OTCharts JSON.",
+                "Invalid OTCharts JSON response.",
                 "DATA_ERROR"
             )
 
         return data
+
+    # ==================================================
+    # OTCHARTS ONE-TIME CANDLE DOWNLOAD
+    # ==================================================
 
     def _otcharts_bootstrap(self):
 
@@ -465,13 +533,34 @@ class MultiFeed:
             total = 0
 
             try:
+
+                # Skip symbols which already have candles.
+                missing = [
+                    symbol
+                    for symbol in self.assets
+                    if self._existing_candles(symbol) == 0
+                ]
+
+                if not missing:
+                    self.otcharts_status = (
+                        "EXISTING_CANDLES"
+                    )
+
+                    self.otcharts_checked = True
+                    return 0
+
                 # One catalogue request.
                 catalog = self._otcharts_get(
                     "/v1/symbols",
-                    {"venue": OTCHARTS_VENUE}
+                    {
+                        "venue": OTCHARTS_VENUE
+                    }
                 )
 
-                entries = catalog.get("symbols", [])
+                entries = catalog.get(
+                    "symbols",
+                    []
+                )
 
                 if not isinstance(entries, list):
                     raise FeedError(
@@ -497,12 +586,13 @@ class MultiFeed:
                     len(available)
                 )
 
-                # Only request symbols present in catalogue.
-                for symbol in self.assets:
+                # Fetch only configured symbols
+                # which are present in the catalogue.
+                for symbol in missing:
 
                     if symbol not in available:
-                        log.info(
-                            "OTCharts does not list %s",
+                        log.warning(
+                            "OTCharts symbol not listed: %s",
                             symbol
                         )
                         continue
@@ -518,7 +608,16 @@ class MultiFeed:
                             }
                         )
 
-                        rows = data.get("candles", [])
+                        rows = data.get(
+                            "candles",
+                            []
+                        )
+
+                        if not isinstance(rows, list):
+                            raise FeedError(
+                                "OTCharts candles field invalid.",
+                                "DATA_ERROR"
+                            )
 
                         saved = self._save_rows(
                             symbol,
@@ -528,53 +627,77 @@ class MultiFeed:
                         total += saved
 
                         log.info(
-                            "OTCharts %s: saved=%d",
+                            "OTCharts %s: received=%d saved=%d",
                             symbol,
+                            len(rows),
                             saved
                         )
 
                     except FeedError as exc:
+
                         log.warning(
-                            "OTCharts %s skipped: %s",
+                            "OTCharts %s failed: %s",
                             symbol,
                             exc
                         )
 
+                        self.otcharts_status = exc.status
+
                         if exc.status in (
                             "AUTH_ERROR",
                             "PLAN_ERROR",
-                            "RATE_LIMITED"
+                            "RATE_LIMITED",
+                            "HTTP_ERROR",
+                            "NETWORK_ERROR"
                         ):
                             break
 
-                self.otcharts_status = (
+                if total > 0:
+                    self.otcharts_status = (
+                        "CANDLES_LOADED"
+                    )
+
+                elif self.otcharts_status in (
+                    "KEY_READY",
                     "CANDLES_LOADED"
-                    if total else "NO_MATCHING_DATA"
-                )
+                ):
+                    self.otcharts_status = (
+                        "NO_MATCHING_DATA"
+                    )
 
             except FeedError as exc:
 
                 self.otcharts_status = exc.status
 
-                log.warning(
+                log.error(
                     "OTCharts bootstrap failed: %s",
                     exc
                 )
 
+            except Exception as exc:
+
+                self.otcharts_status = "ERROR"
+
+                log.exception(
+                    "OTCharts unexpected error: %s",
+                    exc
+                )
+
             finally:
-                # Do not spend free quota in a retry loop.
+                # Do not repeatedly spend free API quota.
                 self.otcharts_checked = True
 
             return total
 
     # ==================================================
-    # OTCFEED REQUEST
+    # OTCFEED RETRY-AFTER
     # ==================================================
 
     def _parse_retry_after(self, response):
 
         raw = response.headers.get(
-            "Retry-After", ""
+            "Retry-After",
+            ""
         )
 
         if raw.isdigit():
@@ -596,6 +719,10 @@ class MultiFeed:
 
         return 1800
 
+    # ==================================================
+    # OTCFEED REQUEST
+    # ==================================================
+
     def _request(self, symbol):
 
         if not self.keys:
@@ -604,15 +731,19 @@ class MultiFeed:
                 "AUTH_ERROR"
             )
 
-        order = list(range(
-            self.active_key_index,
-            len(self.keys)
-        ))
+        order = list(
+            range(
+                self.active_key_index,
+                len(self.keys)
+            )
+        )
 
-        order += list(range(
-            0,
-            self.active_key_index
-        ))
+        order += list(
+            range(
+                0,
+                self.active_key_index
+            )
+        )
 
         errors = []
 
@@ -676,6 +807,7 @@ class MultiFeed:
                     else "Rate limit reached"
                 )
 
+                # Do not rotate keys to bypass quota.
                 raise FeedError(
                     f"OTCFeed rate limit: {message}",
                     "RATE_LIMITED",
@@ -696,7 +828,8 @@ class MultiFeed:
 
             if not response.ok:
                 raise FeedError(
-                    f"OTCFeed HTTP {response.status_code}",
+                    f"OTCFeed HTTP {response.status_code}: "
+                    f"{response.text[:300]}",
                     "HTTP_ERROR"
                 )
 
@@ -762,7 +895,7 @@ class MultiFeed:
         return saved
 
     # ==================================================
-    # SCAN
+    # SCAN ONCE
     # ==================================================
 
     def scan_once(self):
@@ -771,11 +904,13 @@ class MultiFeed:
         errors = []
         final_status = "DELAYED_15M"
 
-        # OTCharts Free: one-time only.
+        # OTCharts REST candles:
+        # one-time download, no live stream.
         try:
             total += self._otcharts_bootstrap()
 
         except Exception as exc:
+
             log.exception(
                 "OTCharts bootstrap error"
             )
@@ -784,7 +919,7 @@ class MultiFeed:
                 f"OTCharts: {exc}"
             )
 
-        # OTCFeed polling remains unchanged.
+        # OTCFeed requests.
         for symbol in self.assets:
 
             try:
@@ -836,7 +971,7 @@ class MultiFeed:
             self.last_saved = total
             self.last_update = int(time.time())
 
-            # Free OTCharts has no stream.
+            # Free OTCharts key has no live stream.
             self.live_ticks = 0
 
             if errors:
@@ -890,7 +1025,7 @@ class MultiFeed:
                 time.sleep(1)
 
     # ==================================================
-    # START / STOP
+    # START
     # ==================================================
 
     def start(self):
@@ -911,12 +1046,17 @@ class MultiFeed:
         log.info(
             "MultiFeed started: symbols=%d "
             "OTCFeed plan=%s poll=%d "
-            "OTCharts venue=%s",
+            "OTCharts venue=%s key=%s",
             len(self.assets),
             PLAN,
             POLL_SECONDS,
-            OTCHARTS_VENUE
+            OTCHARTS_VENUE,
+            bool(OTCHARTS_KEY)
         )
+
+    # ==================================================
+    # STOP
+    # ==================================================
 
     def stop(self):
 
@@ -942,7 +1082,9 @@ class MultiFeed:
 
             return {
                 "status": self.status,
+
                 "last_error": self.last_error,
+
                 "last_request": self.last_request,
                 "last_update": self.last_update,
                 "last_saved": self.last_saved,
@@ -965,6 +1107,7 @@ class MultiFeed:
                 ),
 
                 "retry_after": self.retry_after,
+
                 "symbol_results": dict(
                     self.symbol_results
                 ),
@@ -989,5 +1132,7 @@ class MultiFeed:
                     self.otcharts_symbols
                 ),
 
-                "data_mode": "DELAYED_OR_REST_CANDLES"
+                "data_mode": (
+                    "DELAYED_OR_REST_CANDLES"
+                )
             }
