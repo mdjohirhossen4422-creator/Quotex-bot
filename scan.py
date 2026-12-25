@@ -1,4 +1,4 @@
-MIN_CANDLES = 35
+MIN_CANDLES = 8
 MIN_SCORE = 80
 STRONG_SCORE = 90
 
@@ -45,7 +45,6 @@ def analyze_pair(candles):
         key=lambda x: int(x["timestamp"])
     )
 
-    # Remove duplicate timestamps.
     unique = {}
     for candle in candles:
         unique[int(candle["timestamp"])] = candle
@@ -65,7 +64,6 @@ def analyze_pair(candles):
             )
         }
 
-    # Analyze only the latest 35 candles.
     recent = candles[-MIN_CANDLES:]
 
     for i in range(1, len(recent)):
@@ -78,7 +76,7 @@ def analyze_pair(candles):
             return {
                 "signal": "WAIT",
                 "confidence": 0,
-                "reason": "Latest 35 candles have M1 gap"
+                "reason": "Latest 8 candles have M1 gap"
             }
 
     closes = [float(c["close"]) for c in recent]
@@ -91,7 +89,7 @@ def analyze_pair(candles):
     reasons = []
 
     fast = ema(closes, 5)
-    slow = ema(closes, 13)
+    slow = ema(closes, 8)
     current_rsi = rsi(closes)
 
     momentum = closes[-1] - closes[-4]
@@ -119,6 +117,7 @@ def analyze_pair(candles):
         reasons.append("RSI bearish")
 
     body = float(last["close"]) - float(last["open"])
+
     candle_range = max(
         float(last["high"]) - float(last["low"]),
         1e-12
