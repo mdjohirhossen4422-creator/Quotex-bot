@@ -30,24 +30,27 @@ app = Flask(__name__)
 
 
 # ==============================
+# SETTINGS
+# ==============================
+
+MIN_CANDLES = 8
+MAX_CANDLE_AGE_SECONDS = 1800
+
+
+# ==============================
 # CORS
 # ==============================
 
 @app.after_request
 def add_cors_headers(response):
-
     response.headers["Access-Control-Allow-Origin"] = "*"
-
     response.headers["Access-Control-Allow-Methods"] = (
         "GET, POST, OPTIONS"
     )
-
     response.headers["Access-Control-Allow-Headers"] = (
         "Content-Type, Authorization"
     )
-
     response.headers["Access-Control-Max-Age"] = "86400"
-
     return response
 
 
@@ -215,19 +218,57 @@ def build_signals():
                     completed_only=True
                 )
 
-                if len(candles) < 35:
+                if len(candles) < MIN_CANDLES:
 
                     results[symbol] = {
                         "signal": "WAIT",
                         "confidence": 0,
                         "candles": len(candles),
                         "reason": (
-                            "Need 35 completed candles; "
+                            f"Need {MIN_CANDLES} completed candles; "
                             f"got {len(candles)}"
                         )
                     }
 
                     continue
+
+                # ==============================
+                # DATA FRESHNESS CHECK
+                # ==============================
+
+                latest_timestamp = int(
+                    candles[-1]["timestamp"]
+                )
+
+                candle_age = int(time.time()) - latest_timestamp
+
+                if candle_age > MAX_CANDLE_AGE_SECONDS:
+
+                    results[symbol] = {
+                        "signal": "WAIT",
+                        "confidence": 0,
+                        "candles": len(candles),
+                        "reason": (
+                            f"Data is stale ({candle_age // 60} minutes old)"
+                        )
+                    }
+
+                    continue
+
+                if candle_age < 0:
+
+                    results[symbol] = {
+                        "signal": "WAIT",
+                        "confidence": 0,
+                        "candles": len(candles),
+                        "reason": "Candle timestamp is in the future"
+                    }
+
+                    continue
+
+                # ==============================
+                # ANALYSIS
+                # ==============================
 
                 analysis = analyze_pair(candles)
 
