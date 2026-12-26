@@ -1,28 +1,28 @@
 """
-QX QUANT - HIGH QUALITY AI SIGNAL ENGINE
-M1 OTC | UP / DOWN / WAIT
-Conservative multi-factor analysis
+QX QUANT - CONSERVATIVE M1 OTC SCANNER
+UP / DOWN / WAIT
 """
 
 import time
 from math import isfinite
 
-MIN_CANDLES = 8
-MAX_CANDLES = 20
+MIN_CANDLES = 13
+MAX_CANDLES = 50
 MIN_SCORE = 80
 MIN_VOTE_MARGIN = 2
 MAX_DATA_AGE = 180
 
 
 def ema(values, period):
-    if len(values) < period:
+    if not values:
         return None
 
+    period = min(period, len(values))
     alpha = 2.0 / (period + 1.0)
     result = float(values[0])
 
     for value in values[1:]:
-        result = alpha * float(value) + (1-alpha) * result
+        result = alpha * float(value) + (1 - alpha) * result
 
     return result
 
@@ -32,12 +32,11 @@ def rsi(values, period=7):
         return 50.0
 
     changes = [
-        values[i] - values[i-1]
+        values[i] - values[i - 1]
         for i in range(1, len(values))
     ]
 
     recent = changes[-period:]
-
     gains = [max(x, 0) for x in recent]
     losses = [max(-x, 0) for x in recent]
 
@@ -48,14 +47,13 @@ def rsi(values, period=7):
         return 100.0 if avg_gain > 0 else 50.0
 
     rs = avg_gain / avg_loss
-
     return 100 - (100 / (1 + rs))
 
 
-def wait_result(reason, confidence=0, candles=0):
+def wait_result(reason, candles=0):
     return {
         "signal": "WAIT",
-        "confidence": int(confidence),
+        "confidence": None,
         "risk_level": "HIGH",
         "strength": "WAIT",
         "reason": reason,
@@ -66,7 +64,6 @@ def wait_result(reason, confidence=0, candles=0):
 def valid_candle(c):
     try:
         timestamp = int(c["timestamp"])
-
         o = float(c["open"])
         h = float(c["high"])
         low = float(c["low"])
@@ -100,52 +97,47 @@ def analyze_pair(candles):
     if not isinstance(candles, (list, tuple)):
         return wait_result("Invalid candle data")
 
-    # Remove invalid candles and duplicate timestamps
     unique = {}
 
     for candle in candles:
         if valid_candle(candle):
             unique[int(candle["timestamp"])] = candle
 
-    rows = [
-        unique[t]
-        for t in sorted(unique)
-    ]
+    rows = [unique[t] for t in sorted(unique)]
 
     if len(rows) < MIN_CANDLES:
         return wait_result(
-            f"Need {MIN_CANDLES} completed candles; got {len(rows)}",
-            candles=len(rows)
+            f"Need {MIN_CANDLES} candles; got {len(rows)}",
+            len(rows)
         )
 
     rows = rows[-MAX_CANDLES:]
 
-    # Require continuous M1 candles
+    # Verify recent M1 candle continuity
     recent = rows[-MIN_CANDLES:]
 
     for i in range(1, len(recent)):
         gap = (
             int(recent[i]["timestamp"])
-            - int(recent[i-1]["timestamp"])
+            - int(recent[i - 1]["timestamp"])
         )
 
         if gap != 60:
             return wait_result(
                 "M1 candle gap detected",
-                candles=len(rows)
+                len(rows)
             )
 
-    # Require fresh data
     latest_time = int(rows[-1]["timestamp"])
     age = int(time.time()) - latest_time
 
     if age < 0:
-        return wait_result("Future candle timestamp")
+        return wait_result("Future candle timestamp", len(rows))
 
     if age > MAX_DATA_AGE:
         return wait_result(
             f"Data stale: {age} seconds old",
-            candles=len(rows)
+            len(rows)
         )
 
     opens = [float(c["open"]) for c in rows]
@@ -154,48 +146,37 @@ def analyze_pair(candles):
     closes = [float(c["close"]) for c in rows]
 
     ranges = [
-        max(h-l, 1e-12)
+        max(h - l, 1e-12)
         for h, l in zip(highs, lows)
     ]
 
     if len(set(closes[-8:])) < 3:
-        return wait_result(
-            "Market too flat",
-            candles=len(rows)
-        )
+        return wait_result("Market too flat", len(rows))
 
-    # Volatility filter
-    recent_ranges = sorted(ranges[-8:])
-    median_range = recent_ranges[4]
+    median_range = sorted(ranges[-8:])[4]
 
     if median_range <= 0:
-        return wait_result("Invalid volatility")
+        return wait_result("Invalid volatility", len(rows))
 
     if ranges[-1] > median_range * 3:
         return wait_result(
             "Abnormal volatility spike",
-            candles=len(rows)
+            len(rows)
         )
 
-    # Indicators
     fast_ema = ema(closes, 5)
     slow_ema = ema(closes, 13)
     current_rsi = rsi(closes, 7)
 
-    last = rows[-1]
+    if fast_ema is None or slow_ema is None:
+        return wait_result("EMA data insufficient", len(rows))
 
     body = closes[-1] - opens[-1]
     candle_range = ranges[-1]
-
     body_ratio = abs(body) / candle_range
 
-    upper_wick = (
-        highs[-1] - max(opens[-1], closes[-1])
-    )
-
-    lower_wick = (
-        min(opens[-1], closes[-1]) - lows[-1]
-    )
+    upper_wick = highs[-1] - max(opens[-1], closes[-1])
+    lower_wick = min(opens[-1], closes[-1]) - lows[-1]
 
     upper_ratio = max(0, upper_wick) / candle_range
     lower_ratio = max(0, lower_wick) / candle_range
@@ -204,16 +185,16 @@ def analyze_pair(candles):
     down = 0
     reasons = []
 
-    # 1. EMA Trend
+    # EMA trend
     if fast_ema > slow_ema:
         up += 2
-        reasons.append("EMA bullish trend")
+        reasons.append("EMA bullish")
 
     elif fast_ema < slow_ema:
         down += 2
-        reasons.append("EMA bearish trend")
+        reasons.append("EMA bearish")
 
-    # 2. Momentum
+    # Momentum
     momentum = closes[-1] - closes[-4]
 
     if momentum > 0:
@@ -224,7 +205,7 @@ def analyze_pair(candles):
         down += 1
         reasons.append("Negative momentum")
 
-    # 3. RSI confirmation
+    # RSI
     if 52 <= current_rsi <= 68:
         up += 1
         reasons.append("RSI bullish")
@@ -233,18 +214,18 @@ def analyze_pair(candles):
         down += 1
         reasons.append("RSI bearish")
 
-    # 4. Candle strength
+    # Candle strength
     if body_ratio >= 0.50:
 
         if body > 0:
             up += 1
-            reasons.append("Strong bullish candle")
+            reasons.append("Bullish candle")
 
         elif body < 0:
             down += 1
-            reasons.append("Strong bearish candle")
+            reasons.append("Bearish candle")
 
-    # 5. Breakout
+    # Breakout
     previous_high = max(highs[-6:-1])
     previous_low = min(lows[-6:-1])
 
@@ -256,38 +237,20 @@ def analyze_pair(candles):
         down += 2
         reasons.append("Bearish breakdown")
 
-    # 6. Rejection wick protection
     if up > down and upper_ratio > 0.58:
-        return wait_result(
-            "Upper wick rejection risk",
-            candles=len(rows)
-        )
+        return wait_result("Upper wick rejection risk", len(rows))
 
     if down > up and lower_ratio > 0.58:
-        return wait_result(
-            "Lower wick rejection risk",
-            candles=len(rows)
-        )
+        return wait_result("Lower wick rejection risk", len(rows))
 
-    # 7. Overbought / oversold protection
     if up > down and current_rsi >= 75:
-        return wait_result(
-            "RSI overbought - avoid chasing",
-            candles=len(rows)
-        )
+        return wait_result("RSI overbought", len(rows))
 
     if down > up and current_rsi <= 25:
-        return wait_result(
-            "RSI oversold - avoid chasing",
-            candles=len(rows)
-        )
+        return wait_result("RSI oversold", len(rows))
 
-    # 8. Agreement check
     if up == down:
-        return wait_result(
-            "No clear direction",
-            candles=len(rows)
-        )
+        return wait_result("No clear direction", len(rows))
 
     winning = max(up, down)
     losing = min(up, down)
@@ -298,42 +261,20 @@ def analyze_pair(candles):
     direction = "UP" if up > down else "DOWN"
 
     if margin < MIN_VOTE_MARGIN:
-        return wait_result(
-            "Indicator disagreement",
-            score,
-            len(rows)
-        )
+        return wait_result("Indicator disagreement", len(rows))
 
     if score < MIN_SCORE:
-        return wait_result(
-            "Confidence below required level",
-            score,
-            len(rows)
-        )
+        return wait_result("Confirmation below required level", len(rows))
 
     if winning < 4:
-        return wait_result(
-            "Not enough independent confirmations",
-            score,
-            len(rows)
-        )
+        return wait_result("Not enough confirmations", len(rows))
 
-    # Latest candle must confirm direction
     if direction == "UP" and closes[-1] <= opens[-1]:
-        return wait_result(
-            "Latest candle does not confirm UP",
-            score,
-            len(rows)
-        )
+        return wait_result("Latest candle does not confirm UP", len(rows))
 
     if direction == "DOWN" and closes[-1] >= opens[-1]:
-        return wait_result(
-            "Latest candle does not confirm DOWN",
-            score,
-            len(rows)
-        )
+        return wait_result("Latest candle does not confirm DOWN", len(rows))
 
-    # Final approved signal
     return {
         "signal": direction,
         "confidence": score,
