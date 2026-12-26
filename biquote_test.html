@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BiQuote Live Test</title>
+  <script src="https://cdn.jsdelivr.net/npm/@microsoft/signalr@8.0.7/dist/browser/signalr.min.js"></script>
+</head>
+<body style="background:#101522;color:white;font-family:Arial;padding:20px">
+
+<h2>BIQUOTE LIVE TICK TEST</h2>
+<p id="status">Connecting...</p>
+<h1 id="price">Waiting...</h1>
+<div id="ticks"></div>
+
+<script>
+const connection = new signalR.HubConnectionBuilder()
+  .withUrl("https://biquote.io/hubs/tick")
+  .withAutomaticReconnect()
+  .build();
+
+connection.on("ReceiveTick", tick => {
+  document.getElementById("price").innerText =
+    tick.symbol + " : " + tick.mid;
+
+  document.getElementById("ticks").innerText =
+    "Bid: " + tick.bid +
+    " | Ask: " + tick.ask +
+    " | Time: " + tick.timestamp;
+});
+
+async function start() {
+  try {
+    await connection.start();
+    await connection.invoke("Subscribe", ["EURUSD"]);
+    document.getElementById("status").innerText =
+      "CONNECTED - LIVE STREAM";
+  } catch (e) {
+    document.getElementById("status").innerText =
+      "ERROR: " + e;
+  }
+}
+
+start();
+</script>
+</body>
+</html>
