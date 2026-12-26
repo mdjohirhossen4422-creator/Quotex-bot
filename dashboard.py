@@ -11,15 +11,22 @@ from scan import analyze_pair
 from market_qx_candles import MultiFeed
 from biquote_feed import BiQuoteFeed
 
+
+# ==========================================
+# QX QUANT - PREMIUM SIGNAL DASHBOARD
+# ==========================================
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s"
 )
+
 log = logging.getLogger("QX_QUANT")
 
 app = Flask(__name__)
 
 DB_PATH = os.getenv("CANDLE_DB", "data/candles.db")
+
 store = CandleStore(DB_PATH)
 
 OTC_PAIRS = [
@@ -37,49 +44,55 @@ FOREX_PAIRS = [
     "USDJPY"
 ]
 
-all_pairs = OTC_PAIRS + FOREX_PAIRS
+ALL_PAIRS = OTC_PAIRS + FOREX_PAIRS
 
-# Start both feeds once per application process.
+
+# ==========================================
+# FEED INITIALIZATION
+# ==========================================
+
 biquote = BiQuoteFeed(store)
+
 otcfeed = MultiFeed(
     assets=OTC_PAIRS,
     periods=[60],
     store=store
 )
 
-start_lock = threading.Lock()
+feed_lock = threading.Lock()
 feeds_started = False
 
 
 def start_feeds():
     global feeds_started
 
-    with start_lock:
+    with feed_lock:
         if feeds_started:
             return
-
         feeds_started = True
-
-    log.info("Starting QX QUANT data feeds")
 
     try:
         biquote.start()
-        log.info("BiQuote Forex feed start requested")
+        log.info("BiQuote Forex feed started")
     except Exception:
         log.exception("BiQuote startup failed")
 
     try:
         otcfeed.start()
-        log.info("OTCFeed worker start requested")
+        log.info("OTCFeed worker started")
     except Exception:
         log.exception("OTCFeed startup failed")
 
 
-def utc_now():
+# ==========================================
+# DATA HELPERS
+# ==========================================
+
+def server_time():
     return datetime.now(timezone.utc).isoformat()
 
 
-def age_seconds(symbol):
+def get_age(symbol):
     timestamp = store.latest_timestamp(symbol)
 
     if timestamp is None:
@@ -88,110 +101,209 @@ def age_seconds(symbol):
     return max(0, int(time.time()) - int(timestamp))
 
 
-def pair_status(symbol):
+def wait_response(symbol, reason, candles=0, age=None):
+    return {
+        "symbol": symbol,
+        "signal": "WAIT",
+        "confidence": 0,
+        "candles": candles,
+        "age_seconds": age,
+        "reason": reason
+    }
+
+
+# ==========================================
+# SIGNAL ENGINE
+# ==========================================
+
+def analyze_market(symbol):
+
+    if symbol not in ALL_PAIRS:
+        return wait_response(symbol, "Invalid market")
+
     candles = store.get_candles(
         symbol,
         limit=100,
         completed_only=True
     )
 
-    age = age_seconds(symbol)
+    count = len(candles)
+    age = get_age(symbol)
 
+    # OTC must never use Forex data.
     if symbol in OTC_PAIRS:
-        feed = otcfeed.state()
-        status = feed.get("status", "NOT_STARTED")
 
-        # OTCFeed is delayed by 15 minutes, not a live OTC stream.
-        return {
-            "symbol": symbol,
-            "signal": "WAIT",
-            "confidence": 0,
-            "candles": len(candles),
-            "age_seconds": age,
-            "reason": (
-                "OTCFeed daily limit reached"
-                if status == "RATE_LIMITED"
-                else "OTC data is delayed 15 minutes; live M1 signal unavailable"
+        state = otcfeed.state()
+        status = state.get("status", "NOT_STARTED")
+
+        if status == "RATE_LIMITED":
+            reason = "OTCFeed daily API limit reached"
+
+        elif status == "AUTH_ERROR":
+            reason = "OTCFeed API key error"
+
+        elif status == "PLAN_ERROR":
+            reason = "OTCFeed plan restriction"
+
+        elif status == "NOT_STARTED":
+            reason = "OTCFeed has not started"
+
+        else:
+            reason = (
+                "OTCFeed data is delayed 15 minutes. "
+                "Live M1 signal unavailable."
             )
-        }
 
-    if symbol not in FOREX_PAIRS:
-        return {
-            "symbol": symbol,
-            "signal": "WAIT",
-            "confidence": 0,
-            "candles": len(candles),
-            "age_seconds": age,
-            "reason": "Unknown market"
-        }
+        return wait_response(
+            symbol, reason, count, age
+        )
+
+    # ======================================
+    # FOREX LIVE DATA VALIDATION
+    # ======================================
 
     state = biquote.state()
 
-    if state["status"] != "CONNECTED":
-        return {
-            "symbol": symbol,
-            "signal": "WAIT",
-            "confidence": 0,
-            "candles": len(candles),
-            "age_seconds": age,
-            "reason": "BiQuote Forex feed is not connected"
-        }
+    if state.get("status") != "CONNECTED":
+        return wait_response(
+            symbol,
+            "BiQuote Forex feed not connected",
+            count,
+            age
+        )
 
-    if len(candles) < 13:
-        return {
-            "symbol": symbol,
-            "signal": "WAIT",
-            "confidence": 0,
-            "candles": len(candles),
-            "age_seconds": age,
-            "reason": "Need at least 13 completed M1 candles"
-        }
+    latest_tick = state.get("latest", {}).get(symbol)
+
+    if not latest_tick:
+        return wait_response(
+            symbol,
+            "Waiting for fresh Forex tick",
+            count,
+            age
+        )
+
+    tick_age = int(time.time()) - int(latest_tick["time"])
+
+    if tick_age < 0 or tick_age > 120:
+        return wait_response(
+            symbol,
+            "Forex tick is stale",
+            count,
+            age
+        )
+
+    if count < 13:
+        return wait_response(
+            symbol,
+            "Need 13 completed M1 candles",
+            count,
+            age
+        )
 
     if age is None or age > 180:
+        return wait_response(
+            symbol,
+            "Completed M1 candle is stale",
+            count,
+            age
+        )
+
+    # ======================================
+    # RUN SCANNER
+    # ======================================
+
+    try:
+        result = analyze_pair(candles)
+
+        signal = result.get("signal", "WAIT")
+
+        if signal not in ("UP", "DOWN"):
+            signal = "WAIT"
+
         return {
             "symbol": symbol,
-            "signal": "WAIT",
-            "confidence": 0,
-            "candles": len(candles),
+            "signal": signal,
+            "confidence": result.get("confidence") or 0,
+            "candles": result.get("candles", count),
             "age_seconds": age,
-            "reason": "Forex candle data is stale"
+            "reason": result.get("reason", ""),
+            "risk_level": result.get("risk_level", "HIGH"),
+            "strength": result.get("strength", "WAIT")
         }
 
-    result = analyze_pair(candles)
+    except Exception as exc:
+        log.exception("Analysis failed for %s", symbol)
 
-    signal = result.get("signal", "WAIT")
-    if signal not in ("UP", "DOWN"):
-        signal = "WAIT"
-
-    return {
-        "symbol": symbol,
-        "signal": signal,
-        "confidence": result.get("confidence") or 0,
-        "candles": len(candles),
-        "age_seconds": age,
-        "reason": result.get("reason", "")
-    }
+        return wait_response(
+            symbol,
+            "Analysis error: " + str(exc),
+            count,
+            age
+        )
 
 
-@app.get("/")
-def home():
-    return render_template_string(HTML)
+# ==========================================
+# STAR COMMAND
+# ==========================================
 
+@app.post("/api/star")
+def star_command():
+
+    body = request.get_json(silent=True) or {}
+
+    symbol = str(body.get("symbol", "")).strip()
+
+    if symbol not in ALL_PAIRS:
+        return jsonify({
+            "signal": "WAIT",
+            "reason": "Invalid market"
+        }), 400
+
+    log.info("STAR COMMAND ACTIVATED: %s", symbol)
+
+    result = analyze_market(symbol)
+
+    result["command"] = "STAR_SIGNAL"
+    result["generated_at"] = server_time()
+
+    return jsonify(result)
+
+
+# Compatibility with old Generate Signal button.
+@app.post("/api/signal")
+def signal_command():
+
+    body = request.get_json(silent=True) or {}
+
+    symbol = str(body.get("symbol", "")).strip()
+
+    if symbol not in ALL_PAIRS:
+        return jsonify({"error": "Invalid symbol"}), 400
+
+    return jsonify(analyze_market(symbol))
+
+
+# ==========================================
+# DASHBOARD API
+# ==========================================
 
 @app.get("/health")
 def health():
+
     return jsonify({
         "status": "ok",
-        "time": utc_now()
+        "app": "QX QUANT",
+        "time": server_time()
     })
 
 
 @app.get("/api/state")
 def api_state():
-    pairs = {
-        symbol: pair_status(symbol)
-        for symbol in all_pairs
-    }
+
+    results = {}
+
+    for symbol in ALL_PAIRS:
+        results[symbol] = analyze_market(symbol)
 
     return jsonify({
         "app": "QX QUANT",
@@ -200,23 +312,22 @@ def api_state():
             "otcfeed": otcfeed.state()
         },
         "total_candles": store.count(),
-        "pairs": pairs,
-        "server_time": utc_now()
+        "pairs": results,
+        "server_time": server_time()
     })
 
 
 @app.get("/api/candles")
 def api_candles():
+
     symbol = request.args.get("symbol", "").strip()
 
-    if symbol not in all_pairs:
+    if symbol not in ALL_PAIRS:
         return jsonify({"error": "Invalid symbol"}), 400
 
     try:
-        limit = max(
-            1,
-            min(int(request.args.get("limit", 100)), 500)
-        )
+        limit = int(request.args.get("limit", 100))
+        limit = max(1, min(limit, 500))
     except ValueError:
         return jsonify({"error": "Invalid limit"}), 400
 
@@ -228,198 +339,436 @@ def api_candles():
 
     return jsonify({
         "symbol": symbol,
-        "candles": candles,
         "count": len(candles),
-        "age_seconds": age_seconds(symbol)
+        "age_seconds": get_age(symbol),
+        "candles": candles
     })
 
 
-@app.post("/api/signal")
-def api_signal():
-    body = request.get_json(silent=True) or {}
-    symbol = str(body.get("symbol", "")).strip()
+# ==========================================
+# PREMIUM MOBILE DASHBOARD
+# ==========================================
 
-    if symbol not in all_pairs:
-        return jsonify({"error": "Invalid symbol"}), 400
-
-    result = pair_status(symbol)
-    result["generated_at"] = utc_now()
-
-    return jsonify(result)
-
-
-HTML = """
+HTML = r"""
 <!DOCTYPE html>
 <html>
 <head>
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>QX QUANT</title>
+<meta charset="UTF-8">
+<meta name="viewport"
+ content="width=device-width, initial-scale=1">
+
+<title>QX QUANT PREMIUM</title>
+
 <style>
-*{box-sizing:border-box}
+
+*{
+ box-sizing:border-box;
+}
+
 body{
- margin:0;padding:16px;background:#080d18;color:#edf3ff;
- font-family:Arial,sans-serif
+ margin:0;
+ padding:15px;
+ background:#070b15;
+ color:#f2f6ff;
+ font-family:Arial,sans-serif;
 }
-header,.panel{
- background:#111d30;border:1px solid #263c5b;
- border-radius:16px;padding:17px;margin-bottom:14px
+
+.header{
+ background:linear-gradient(135deg,#142a43,#101a2d);
+ border:1px solid #294565;
+ border-radius:18px;
+ padding:22px;
+ margin-bottom:15px;
 }
-h1{margin:0;color:#20d8c5;font-size:34px}
-.sub,.small{color:#9aabc4;font-size:13px;margin-top:7px}
-.status{font-size:14px;color:#b6c7dd;line-height:1.65}
-select,button{
- width:100%;padding:15px;border-radius:11px;
- border:1px solid #344b6b;background:#182840;
- color:white;font-size:16px;margin-top:12px
+
+.logo{
+ font-size:32px;
+ font-weight:900;
+ color:#22dfcb;
 }
-button{background:#07877e;font-weight:bold}
+
+.subtitle{
+ color:#a9bad1;
+ font-size:12px;
+ letter-spacing:2px;
+ margin-top:7px;
+}
+
+.card{
+ background:#111c2e;
+ border:1px solid #263c59;
+ border-radius:16px;
+ padding:17px;
+ margin-bottom:15px;
+}
+
+.heading{
+ font-size:13px;
+ font-weight:bold;
+ color:#9eb4d1;
+ letter-spacing:1px;
+ margin-bottom:12px;
+}
+
+.status{
+ font-size:13px;
+ line-height:1.9;
+ color:#d6e2f5;
+ overflow-wrap:anywhere;
+}
+
+select{
+ width:100%;
+ padding:15px;
+ background:#182941;
+ border:1px solid #345171;
+ border-radius:12px;
+ color:white;
+ font-size:16px;
+}
+
+.star-button{
+ width:100%;
+ padding:20px;
+ margin-top:15px;
+ border:0;
+ border-radius:15px;
+ background:linear-gradient(110deg,#0b9b8e,#08736f);
+ color:white;
+ font-size:20px;
+ font-weight:900;
+ cursor:pointer;
+}
+
+.star-button:active{
+ transform:scale(.98);
+}
+
 .signal{
- font-size:40px;font-weight:bold;text-align:center;
- padding:22px;color:#ffcb68
+ text-align:center;
+ font-size:46px;
+ font-weight:900;
+ padding:25px 5px;
+ color:#ffcc68;
 }
-.up{color:#36e6a0}.down{color:#ff737d}.wait{color:#ffcb68}
-.market{font-weight:bold;margin-bottom:8px}
+
+.up{
+ color:#39e5a0;
+}
+
+.down{
+ color:#ff737d;
+}
+
+.wait{
+ color:#ffcc68;
+}
+
+.reason{
+ text-align:center;
+ color:#aebed4;
+ font-size:13px;
+ line-height:1.7;
+ overflow-wrap:anywhere;
+}
+
+.footer{
+ text-align:center;
+ font-size:11px;
+ color:#758ba8;
+ padding:15px;
+}
+
 </style>
 </head>
+
 <body>
-<header>
-<h1>QX QUANT</h1>
-<div class="sub">PREMIUM AI SIGNAL CENTER · M1</div>
-</header>
 
-<div class="panel">
-<div class="market">CONNECTION STATUS</div>
-<div class="status" id="connection">Starting feeds...</div>
+<div class="header">
+ <div class="logo">QX QUANT</div>
+ <div class="subtitle">
+ PREMIUM AI SIGNAL CENTER · M1
+ </div>
 </div>
 
-<div class="panel">
-<div class="market">SELECT MARKET</div>
-<select id="symbol" onchange="refresh()">
-<option value="AUDCHF_otc">AUDCHF OTC</option>
-<option value="USDBDT_otc">USDBDT OTC</option>
-<option value="EURUSD_otc">EURUSD OTC</option>
-<option value="GBPUSD_otc">GBPUSD OTC</option>
-<option value="USDJPY_otc">USDJPY OTC</option>
-<option value="EURUSD">EURUSD FOREX</option>
-<option value="AUDCHF">AUDCHF FOREX</option>
-<option value="GBPUSD">GBPUSD FOREX</option>
-<option value="USDJPY">USDJPY FOREX</option>
-</select>
+<div class="card">
 
-<button onclick="generate()">⭐ GENERATE SIGNAL</button>
-<div class="signal wait" id="signal">WAIT</div>
-<div class="small" id="details">Waiting for fresh market data</div>
+ <div class="heading">FEED CONNECTION</div>
+
+ <div class="status" id="connection">
+ Connecting...
+ </div>
+
 </div>
 
-<div class="panel">
-<div class="market">LIVE MARKET DATA</div>
-<div class="status" id="marketdata">Loading...</div>
+<div class="card">
+
+ <div class="heading">SELECT MARKET</div>
+
+ <select id="symbol">
+
+  <option value="AUDCHF_otc">AUDCHF OTC</option>
+  <option value="USDBDT_otc">USDBDT OTC</option>
+  <option value="EURUSD_otc">EURUSD OTC</option>
+  <option value="GBPUSD_otc">GBPUSD OTC</option>
+  <option value="USDJPY_otc">USDJPY OTC</option>
+
+  <option value="EURUSD">EURUSD FOREX</option>
+  <option value="AUDCHF">AUDCHF FOREX</option>
+  <option value="GBPUSD">GBPUSD FOREX</option>
+  <option value="USDJPY">USDJPY FOREX</option>
+
+ </select>
+
+ <button
+  class="star-button"
+  id="starButton"
+  onclick="starCommand()">
+
+  ⭐ STAR SIGNAL
+
+ </button>
+
+ <div class="signal wait" id="signal">
+  WAIT
+ </div>
+
+ <div class="reason" id="reason">
+  Select market and press STAR SIGNAL
+ </div>
+
 </div>
 
-<div class="panel">
-<div class="market">FEED DETAILS</div>
-<div class="status" id="feederrors">Loading...</div>
+<div class="card">
+
+ <div class="heading">MARKET DATA</div>
+
+ <div class="status" id="market">
+  Waiting for data...
+ </div>
+
 </div>
+
+<div class="card">
+
+ <div class="heading">FEED DIAGNOSTICS</div>
+
+ <div class="status" id="diagnostics">
+  Loading...
+ </div>
+
+</div>
+
+<div class="footer">
+ QX QUANT · SIGNAL ONLY · NO AUTO TRADING
+</div>
+
 
 <script>
-let latestState = null;
 
-function esc(v){
- return String(v ?? "").replace(/[&<>"']/g, c => ({
-  "&":"&amp;","<":"&lt;",">":"&gt;",
-  '"':"&quot;","'":"&#39;"
- }[c]));
+function safe(value){
+ return String(value ?? "").replace(
+  /[&<>"']/g,
+  c => ({
+   "&":"&amp;",
+   "<":"&lt;",
+   ">":"&gt;",
+   '"':"&quot;",
+   "'":"&#39;"
+  }[c])
+ );
 }
 
-async function refresh(){
+
+function showSignal(data){
+
+ const box = document.getElementById("signal");
+
+ const signal = data.signal || "WAIT";
+
+ box.innerText = signal;
+
+ box.className =
+  "signal " +
+  (signal === "UP" ? "up" :
+   signal === "DOWN" ? "down" : "wait");
+
+ document.getElementById("reason").innerText =
+  "Confidence: " + (data.confidence ?? 0) +
+  "% | Candles: " + (data.candles ?? 0) +
+  " | " + (data.reason || "");
+}
+
+
+async function starCommand(){
+
+ const symbol =
+  document.getElementById("symbol").value;
+
+ const button =
+  document.getElementById("starButton");
+
+ const box =
+  document.getElementById("signal");
+
+ const reason =
+  document.getElementById("reason");
+
+ button.disabled = true;
+ button.innerText = "ANALYZING...";
+
+ box.innerText = "ANALYZING...";
+ box.className = "signal wait";
+
+ reason.innerText =
+  "STAR COMMAND ACTIVATED · Checking market data";
+
  try{
-  const response = await fetch("/api/state");
+
+  const response = await fetch("/api/star",{
+
+   method:"POST",
+
+   headers:{
+    "Content-Type":"application/json"
+   },
+
+   body:JSON.stringify({
+    symbol:symbol
+   })
+
+  });
+
   const data = await response.json();
-  latestState = data;
+
+  showSignal(data);
+
+  if(!response.ok){
+   reason.innerText =
+    data.reason || data.error || "Command failed";
+  }
+
+ }catch(error){
+
+  box.innerText = "WAIT";
+  box.className = "signal wait";
+
+  reason.innerText =
+   "Server error: " + error;
+
+ }finally{
+
+  button.disabled = false;
+  button.innerText = "⭐ STAR SIGNAL";
+
+ }
+
+}
+
+
+async function refreshDashboard(){
+
+ try{
+
+  const response = await fetch("/api/state");
+
+  const data = await response.json();
 
   const b = data.connection.biquote;
   const o = data.connection.otcfeed;
 
   document.getElementById("connection").innerHTML =
-   "BiQuote Forex: "+esc(b.status)+
-   "<br>Forex ticks: "+esc(b.tick_count)+
-   "<br>Last Forex tick: "+esc(b.last_tick ?? "None")+
-   "<br>OTCFeed: "+esc(o.status)+
-   "<br>OTC delay: "+esc(o.delayed_minutes)+" minutes"+
-   "<br>Total candles: "+esc(data.total_candles);
 
-  const symbol = document.getElementById("symbol").value;
+   "BiQuote Forex: " + safe(b.status) +
+
+   "<br>Forex ticks: " + safe(b.tick_count) +
+
+   "<br>Last Forex tick: " + safe(b.last_tick) +
+
+   "<br>OTCFeed: " + safe(o.status) +
+
+   "<br>OTC delayed: " + safe(o.delayed_minutes) +
+
+   " minutes" +
+
+   "<br>Total candles: " + safe(data.total_candles);
+
+
+  const symbol =
+   document.getElementById("symbol").value;
+
   const p = data.pairs[symbol];
 
-  document.getElementById("marketdata").innerHTML =
-   esc(symbol)+
-   "<br>Signal: "+esc(p.signal)+
-   "<br>Completed candles: "+esc(p.candles)+
-   "<br>Data age: "+esc(p.age_seconds ?? "None")+" seconds"+
-   "<br>Reason: "+esc(p.reason);
+  document.getElementById("market").innerHTML =
 
-  document.getElementById("feederrors").innerHTML =
-   "BiQuote: "+esc(b.error || "No error")+
-   "<br>OTCFeed: "+esc(o.last_error || "No error")+
-   "<br>OTC retry after: "+esc(o.retry_after || 0)+" seconds";
+   "Market: " + safe(symbol) +
+
+   "<br>Signal: " + safe(p.signal) +
+
+   "<br>Candles: " + safe(p.candles) +
+
+   "<br>Data age: " + safe(p.age_seconds) +
+
+   " seconds" +
+
+   "<br>Reason: " + safe(p.reason);
+
+
+  document.getElementById("diagnostics").innerHTML =
+
+   "BiQuote error: " + safe(b.error || "None") +
+
+   "<br>OTCFeed error: " +
+   safe(o.last_error || "None") +
+
+   "<br>OTC retry: " +
+   safe(o.retry_after || 0) + " seconds";
 
  }catch(error){
+
   document.getElementById("connection").innerText =
-   "SERVER ERROR: "+error;
+   "SERVER ERROR: " + error;
+
  }
+
 }
 
-async function generate(){
- const symbol = document.getElementById("symbol").value;
- const box = document.getElementById("signal");
- const details = document.getElementById("details");
 
- box.innerText = "ANALYZING...";
- box.className = "signal wait";
- details.innerText = "Checking fresh completed candles...";
+refreshDashboard();
 
- try{
-  const response = await fetch("/api/signal",{
-   method:"POST",
-   headers:{"Content-Type":"application/json"},
-   body:JSON.stringify({symbol})
-  });
+setInterval(refreshDashboard, 5000);
 
-  const data = await response.json();
-
-  box.innerText = data.signal || "WAIT";
-  box.className = "signal "+
-   (data.signal==="UP" ? "up" :
-    data.signal==="DOWN" ? "down" : "wait");
-
-  details.innerText =
-   "Confidence: "+(data.confidence ?? 0)+"%"+
-   " | Candles: "+data.candles+
-   " | "+(data.reason || "");
-
-  refresh();
-
- }catch(error){
-  box.innerText = "WAIT";
-  box.className = "signal wait";
-  details.innerText = "Server error: "+error;
- }
-}
-
-refresh();
-setInterval(refresh,5000);
 </script>
+
 </body>
 </html>
 """
 
 
-if __name__ == "__main__":
+@app.get("/")
+def dashboard():
+
     start_feeds()
-    port = int(os.environ.get("PORT", "10000"))
+
+    return render_template_string(HTML)
+
+
+# ==========================================
+# SERVER START
+# ==========================================
+
+if __name__ == "__main__":
+
+    start_feeds()
+
+    port = int(os.getenv("PORT", "10000"))
+
+    log.info("QX QUANT starting on port %s", port)
+
     app.run(
         host="0.0.0.0",
         port=port,
         debug=False,
-        use_reloader=False
+        use_reloader=False,
+        threaded=True
     )
