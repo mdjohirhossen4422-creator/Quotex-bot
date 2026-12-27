@@ -1,8 +1,3 @@
-"""
-QX QUANT - CONSERVATIVE M1 OTC SCANNER
-UP / DOWN / WAIT
-"""
-
 import time
 from math import isfinite
 
@@ -14,10 +9,9 @@ MAX_DATA_AGE = 180
 
 
 def ema(values, period):
-    if not values:
+    if len(values) < period:
         return None
 
-    period = min(period, len(values))
     alpha = 2.0 / (period + 1.0)
     result = float(values[0])
 
@@ -29,7 +23,7 @@ def ema(values, period):
 
 def rsi(values, period=7):
     if len(values) <= period:
-        return 50.0
+        return None
 
     changes = [
         values[i] - values[i - 1]
@@ -63,13 +57,21 @@ def wait_result(reason, candles=0):
 
 def valid_candle(c):
     try:
-        timestamp = int(c["timestamp"])
-        o = float(c["open"])
-        h = float(c["high"])
-        low = float(c["low"])
-        close = float(c["close"])
+        timestamp = int(
+            c.get("timestamp", c.get("time"))
+        )
 
-        values = [o, h, low, close]
+        if timestamp > 10_000_000_000:
+            timestamp //= 1000
+
+        values = [
+            float(c["open"]),
+            float(c["high"]),
+            float(c["low"]),
+            float(c["close"])
+        ]
+
+        o, h, low, close = values
 
         if timestamp <= 0:
             return False
@@ -86,6 +88,9 @@ def valid_candle(c):
         if low > min(o, h, close):
             return False
 
+        if not bool(c.get("complete", True)):
+            return False
+
         return True
 
     except (KeyError, TypeError, ValueError, OverflowError):
@@ -93,7 +98,6 @@ def valid_candle(c):
 
 
 def analyze_pair(candles):
-
     if not isinstance(candles, (list, tuple)):
         return wait_result("Invalid candle data")
 
@@ -101,25 +105,35 @@ def analyze_pair(candles):
 
     for candle in candles:
         if valid_candle(candle):
-            unique[int(candle["timestamp"])] = candle
+            timestamp = int(
+                candle.get("timestamp", candle.get("time"))
+            )
 
-    rows = [unique[t] for t in sorted(unique)]
+            if timestamp > 10_000_000_000:
+                timestamp //= 1000
+
+            item = dict(candle)
+            item["timestamp"] = timestamp
+            unique[timestamp] = item
+
+    rows = [
+        unique[t] for t in sorted(unique)
+    ]
 
     if len(rows) < MIN_CANDLES:
         return wait_result(
-            f"Need {MIN_CANDLES} candles; got {len(rows)}",
+            f"Need {MIN_CANDLES} completed candles; got {len(rows)}",
             len(rows)
         )
 
     rows = rows[-MAX_CANDLES:]
 
-    # Verify recent M1 candle continuity
     recent = rows[-MIN_CANDLES:]
 
     for i in range(1, len(recent)):
         gap = (
-            int(recent[i]["timestamp"])
-            - int(recent[i - 1]["timestamp"])
+            recent[i]["timestamp"]
+            - recent[i - 1]["timestamp"]
         )
 
         if gap != 60:
@@ -128,7 +142,7 @@ def analyze_pair(candles):
                 len(rows)
             )
 
-    latest_time = int(rows[-1]["timestamp"])
+    latest_time = rows[-1]["timestamp"]
     age = int(time.time()) - latest_time
 
     if age < 0:
@@ -146,14 +160,14 @@ def analyze_pair(candles):
     closes = [float(c["close"]) for c in rows]
 
     ranges = [
-        max(h - l, 1e-12)
-        for h, l in zip(highs, lows)
+        h - low for h, low in zip(highs, lows)
     ]
 
     if len(set(closes[-8:])) < 3:
         return wait_result("Market too flat", len(rows))
 
-    median_range = sorted(ranges[-8:])[4]
+    recent_ranges = sorted(ranges[-8:])
+    median_range = recent_ranges[len(recent_ranges) // 2]
 
     if median_range <= 0:
         return wait_result("Invalid volatility", len(rows))
@@ -168,11 +182,11 @@ def analyze_pair(candles):
     slow_ema = ema(closes, 13)
     current_rsi = rsi(closes, 7)
 
-    if fast_ema is None or slow_ema is None:
-        return wait_result("EMA data insufficient", len(rows))
+    if fast_ema is None or slow_ema is None or current_rsi is None:
+        return wait_result("Indicator data insufficient", len(rows))
 
     body = closes[-1] - opens[-1]
-    candle_range = ranges[-1]
+    candle_range = max(ranges[-1], 1e-12)
     body_ratio = abs(body) / candle_range
 
     upper_wick = highs[-1] - max(opens[-1], closes[-1])
@@ -185,54 +199,43 @@ def analyze_pair(candles):
     down = 0
     reasons = []
 
-    # EMA trend
     if fast_ema > slow_ema:
         up += 2
         reasons.append("EMA bullish")
-
     elif fast_ema < slow_ema:
         down += 2
         reasons.append("EMA bearish")
 
-    # Momentum
     momentum = closes[-1] - closes[-4]
 
     if momentum > 0:
         up += 1
         reasons.append("Positive momentum")
-
     elif momentum < 0:
         down += 1
         reasons.append("Negative momentum")
 
-    # RSI
     if 52 <= current_rsi <= 68:
         up += 1
         reasons.append("RSI bullish")
-
     elif 32 <= current_rsi <= 48:
         down += 1
         reasons.append("RSI bearish")
 
-    # Candle strength
     if body_ratio >= 0.50:
-
         if body > 0:
             up += 1
             reasons.append("Bullish candle")
-
         elif body < 0:
             down += 1
             reasons.append("Bearish candle")
 
-    # Breakout
     previous_high = max(highs[-6:-1])
     previous_low = min(lows[-6:-1])
 
     if closes[-1] > previous_high:
         up += 2
         reasons.append("Bullish breakout")
-
     elif closes[-1] < previous_low:
         down += 2
         reasons.append("Bearish breakdown")
