@@ -1,6 +1,7 @@
 import os
 import time
 import json
+import math
 import logging
 import threading
 import urllib.request
@@ -8,17 +9,13 @@ import urllib.parse
 from pathlib import Path
 
 from flask import Flask, jsonify, request, send_from_directory
-
 from candle_store import CandleStore
 
 try:
     from scan import analyze_pair
 except Exception as exc:
     analyze_pair = None
-    logging.error("SCAN IMPORT ERROR: %s", exc)
-
-
-# ---------------- CONFIG ----------------
+    logging.exception("Scan import failed: %s", exc)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -26,10 +23,9 @@ logging.basicConfig(
 )
 
 app = Flask(__name__)
-
 BASE_DIR = Path(__file__).resolve().parent
-PORT = int(os.getenv("PORT", "10000"))
 
+PORT = int(os.getenv("PORT", "10000"))
 FEED_URL = "https://otcfeed.com/v1/candles"
 
 SUPPORTED_PAIRS = [
@@ -46,45 +42,66 @@ ALL_PAIRS = [
     "USDJPY_otc"
 ]
 
-# Free daily quota is limited.
-# 3 requests every 90 minutes = 24 requests/day.
+# Free API quota protection:
+# 3 requests per round, maximum about 16 rounds/day.
 POLL_SECONDS = max(
     5400,
     int(os.getenv("OTCFEED_POLL_SECONDS", "5400"))
 )
 
+MAX_AGE = 180
 MAX_CANDLES = 100
-MAX_DATA_AGE = 180
 
 store = CandleStore()
-
-state_lock = threading.RLock()
+lock = threading.RLock()
 
 feed_state = {
     "connection": "STARTING",
     "last_update": None,
     "last_error": None,
     "source": "OTCFeed public keyless candles",
+    "live_ticks": 0,
+    "live_stream_available": False,
     "pairs": {}
 }
 
-for pair in ALL_PAIRS:
-    feed_state["pairs"][pair] = {
+for symbol in ALL_PAIRS:
+    feed_state["pairs"][symbol] = {
         "status": "WAIT",
         "candles": 0,
         "last_candle": None,
-        "reason": "Waiting for data"
+        "last_price": None,
+        "age_seconds": None,
+        "reason": "Waiting for feed"
     }
 
 
-# ---------------- PUBLIC FEED ----------------
+def timestamp_of(candle):
+    value = candle.get(
+        "timestamp",
+        candle.get("time", 0)
+    )
+    value = int(float(value))
+
+    if value > 10_000_000_000:
+        value //= 1000
+
+    return value
+
+
+def parse_bool(value):
+    if isinstance(value, str):
+        return value.strip().lower() in (
+            "1", "true", "yes", "complete"
+        )
+    return bool(value)
+
 
 def fetch_public_candles(symbol):
     if symbol not in SUPPORTED_PAIRS:
-        return {
-            "ok": False,
-            "reason": "No keyless public feed for this pair"
-        }
+        raise RuntimeError(
+            "No verified keyless feed for " + symbol
+        )
 
     params = urllib.parse.urlencode({
         "symbol": symbol,
@@ -92,72 +109,90 @@ def fetch_public_candles(symbol):
         "limit": MAX_CANDLES
     })
 
-    url = FEED_URL + "?" + params
-
     req = urllib.request.Request(
-        url,
+        FEED_URL + "?" + params,
         headers={
-            "User-Agent": "QX-QUANT/1.0",
+            "User-Agent": "QX-QUANT/2.0",
             "Accept": "application/json"
         }
     )
 
-    with urllib.request.urlopen(req, timeout=20) as response:
-        raw = response.read().decode("utf-8")
+    with urllib.request.urlopen(req, timeout=25) as response:
+        data = json.loads(
+            response.read().decode("utf-8")
+        )
 
-    data = json.loads(raw)
+    if not isinstance(data, dict) or not data.get("ok"):
+        raise RuntimeError("Invalid feed response")
 
-    if not data.get("ok"):
-        return {
-            "ok": False,
-            "reason": "Feed returned no data"
-        }
+    if data.get("symbol") != symbol:
+        raise RuntimeError("Feed symbol mismatch")
 
     result = []
+    unique = {}
 
     for candle in data.get("candles", []):
         try:
+            timestamp = timestamp_of(candle)
+
+            o = float(candle["open"])
+            h = float(candle["high"])
+            low = float(candle["low"])
+            c = float(candle["close"])
+
+            complete = parse_bool(
+                candle.get("complete", False)
+            )
+
+            values = [o, h, low, c]
+
+            if timestamp <= 0:
+                continue
+
+            if not all(math.isfinite(x) for x in values):
+                continue
+
+            if min(values) <= 0:
+                continue
+
+            if h < max(o, low, c):
+                continue
+
+            if low > min(o, h, c):
+                continue
+
             item = {
-                "time": int(candle["time"]),
-                "open": float(candle["open"]),
-                "high": float(candle["high"]),
-                "low": float(candle["low"]),
-                "close": float(candle["close"]),
-                "complete": bool(
-                    candle.get("complete", False)
-                )
+                "timestamp": timestamp,
+                "open": o,
+                "high": h,
+                "low": low,
+                "close": c,
+                "volume": float(candle.get("volume", 0) or 0),
+                "complete": complete
             }
 
-            if item["complete"]:
-                result.append(item)
+            if complete:
+                unique[timestamp] = item
 
-        except (KeyError, TypeError, ValueError):
+        except (
+            KeyError, TypeError, ValueError,
+            OverflowError
+        ):
             continue
 
-    return {
-        "ok": True,
-        "candles": result
-    }
+    result = [
+        unique[t] for t in sorted(unique)
+    ]
 
+    if not result:
+        raise RuntimeError("No valid completed candles")
 
-# ---------------- DATA UPDATE ----------------
+    return result
+
 
 def update_pair(symbol):
     try:
-        result = fetch_public_candles(symbol)
-
-        if not result.get("ok"):
-            reason = result.get("reason", "No data")
-
-            with state_lock:
-                feed_state["pairs"][symbol].update({
-                    "status": "WAIT",
-                    "reason": reason
-                })
-
-            return False
-
-        candles = result.get("candles", [])
+        candles = fetch_public_candles(symbol)
 
         saved = store.add_many(symbol, candles)
 
@@ -169,70 +204,94 @@ def update_pair(symbol):
 
         latest = all_candles[-1] if all_candles else None
 
-        with state_lock:
-            feed_state["pairs"][symbol].update({
-                "status": "CONNECTED" if latest else "WAIT",
+        if latest:
+            age = int(
+                time.time() - latest["timestamp"]
+            )
+        else:
+            age = None
+
+        fresh = (
+            age is not None
+            and 0 <= age <= MAX_AGE
+        )
+
+        with lock:
+            feed_state["pairs"][symbol] = {
+                "status": "CONNECTED" if fresh else "WAIT",
                 "candles": len(all_candles),
                 "last_candle": (
                     latest["timestamp"] if latest else None
                 ),
+                "last_price": (
+                    latest["close"] if latest else None
+                ),
+                "age_seconds": age,
                 "reason": (
-                    "Candles received; checking freshness"
-                    if latest else "No completed candles"
+                    "Fresh completed candle"
+                    if fresh else
+                    "Candle data is stale; waiting for update"
                 )
-            })
+            }
 
         logging.info(
-            "%s: received=%s saved=%s total=%s",
-            symbol, len(candles), saved, len(all_candles)
+            "%s received=%s saved=%s total=%s age=%s",
+            symbol, len(candles), saved,
+            len(all_candles), age
         )
 
-        return True
+        return fresh
 
     except Exception as exc:
-        logging.exception("FEED ERROR %s", symbol)
+        logging.exception("Feed error: %s", symbol)
 
-        with state_lock:
-            feed_state["pairs"][symbol].update({
-                "status": "WAIT",
-                "reason": str(exc)
-            })
-            feed_state["last_error"] = str(exc)
+        with lock:
+            old = feed_state["pairs"][symbol]
+
+            old["status"] = "WAIT"
+            old["reason"] = str(exc)
+
+            feed_state["last_error"] = (
+                symbol + ": " + str(exc)
+            )
 
         return False
 
 
 def scan_once():
-    success = 0
+    successes = 0
 
     for symbol in SUPPORTED_PAIRS:
-        if update_pair(symbol):
-            success += 1
-
-        # Avoid sending requests too quickly.
+        successes += int(update_pair(symbol))
         time.sleep(3)
 
-    with state_lock:
+    with lock:
         feed_state["last_update"] = int(time.time())
+
         feed_state["connection"] = (
-            "CONNECTED" if success else "WAIT"
+            "CONNECTED" if successes else "WAIT"
         )
 
     logging.info(
-        "Feed scan finished: %s/%s pairs",
-        success, len(SUPPORTED_PAIRS)
+        "Feed round complete: fresh=%s/%s",
+        successes, len(SUPPORTED_PAIRS)
     )
 
 
 def feed_worker():
-    logging.info("Keyless OTC feed worker started")
+    logging.info(
+        "OTCFeed worker started; interval=%s",
+        POLL_SECONDS
+    )
 
     while True:
-        scan_once()
+        try:
+            scan_once()
+        except Exception:
+            logging.exception("Feed worker failed")
+
         time.sleep(POLL_SECONDS)
 
-
-# ---------------- SIGNAL ENGINE ----------------
 
 def get_signal(symbol):
     if symbol not in ALL_PAIRS:
@@ -261,19 +320,20 @@ def get_signal(symbol):
         }
 
     latest = candles[-1]
-    age = time.time() - float(latest["timestamp"])
+    age = int(time.time() - latest["timestamp"])
 
-    if age < -60 or age > MAX_DATA_AGE:
+    if age < 0 or age > MAX_AGE:
         return {
             "signal": "WAIT",
             "reason": "Latest candle is stale or timestamp is invalid",
-            "age_seconds": int(age)
+            "age_seconds": age,
+            "candles": len(candles)
         }
 
     if analyze_pair is None:
         return {
             "signal": "WAIT",
-            "reason": "Signal engine could not load"
+            "reason": "Signal engine unavailable"
         }
 
     try:
@@ -285,24 +345,23 @@ def get_signal(symbol):
                 "reason": "Invalid analysis result"
             }
 
-        signal = str(result.get("signal", "WAIT")).upper()
+        signal = str(
+            result.get("signal", "WAIT")
+        ).upper()
 
         if signal not in ("UP", "DOWN"):
-            return {
-                "signal": "WAIT",
-                "reason": result.get(
-                    "reason", "Confirmation not sufficient"
-                )
-            }
+            result["signal"] = "WAIT"
+            result["data_age_seconds"] = age
+            return result
 
         result["signal"] = signal
-        result["source"] = "OTCFeed"
-        result["data_age_seconds"] = int(age)
+        result["source"] = "OTCFeed public candles"
+        result["data_age_seconds"] = age
 
         return result
 
     except Exception as exc:
-        logging.exception("SIGNAL ERROR %s", symbol)
+        logging.exception("Analysis failed")
 
         return {
             "signal": "WAIT",
@@ -310,24 +369,17 @@ def get_signal(symbol):
         }
 
 
-# ---------------- API ROUTES ----------------
-
 @app.route("/")
 def home():
-    index_file = BASE_DIR / "index.html"
-
-    if index_file.exists():
-        return send_from_directory(str(BASE_DIR), "index.html")
+    if (BASE_DIR / "index.html").exists():
+        return send_from_directory(
+            str(BASE_DIR), "index.html"
+        )
 
     return jsonify({
         "app": "QX QUANT",
         "status": "RUNNING",
-        "message": "Backend is active",
-        "endpoints": [
-            "/api/state",
-            "/api/candles?symbol=EURUSD_otc",
-            "/api/signal?symbol=EURUSD_otc"
-        ]
+        "message": "index.html not found"
     })
 
 
@@ -335,19 +387,21 @@ def home():
 def health():
     return jsonify({
         "ok": True,
-        "status": "running"
+        "status": "RUNNING"
     })
 
 
 @app.route("/api/state")
 def api_state():
-    with state_lock:
-        current = json.loads(json.dumps(feed_state))
+    with lock:
+        current = json.loads(
+            json.dumps(feed_state)
+        )
 
     current["total_candles"] = store.count()
     current["signals"] = {
-        pair: get_signal(pair)
-        for pair in ALL_PAIRS
+        symbol: get_signal(symbol)
+        for symbol in ALL_PAIRS
     }
 
     return jsonify(current)
@@ -359,8 +413,6 @@ def api_candles():
         "symbol", "EURUSD_otc"
     )
 
-    limit = request.args.get("limit", "100")
-
     if symbol not in ALL_PAIRS:
         return jsonify({
             "ok": False,
@@ -368,7 +420,8 @@ def api_candles():
         }), 400
 
     try:
-        limit = max(1, min(int(limit), 500))
+        limit = int(request.args.get("limit", 100))
+        limit = max(1, min(limit, 500))
     except ValueError:
         limit = 100
 
@@ -378,11 +431,21 @@ def api_candles():
         completed_only=True
     )
 
+    latest = candles[-1] if candles else None
+    age = (
+        int(time.time() - latest["timestamp"])
+        if latest else None
+    )
+
     return jsonify({
         "ok": True,
         "symbol": symbol,
         "candles": candles,
-        "count": len(candles)
+        "count": len(candles),
+        "age_seconds": age,
+        "fresh": (
+            age is not None and 0 <= age <= MAX_AGE
+        )
     })
 
 
@@ -403,16 +466,16 @@ def api_signal():
 def api_pairs():
     return jsonify({
         "pairs": ALL_PAIRS,
-        "keyless_supported": SUPPORTED_PAIRS
+        "keyless_supported": SUPPORTED_PAIRS,
+        "live_ticks": False
     })
 
-
-# ---------------- START SERVER ----------------
 
 if __name__ == "__main__":
     worker = threading.Thread(
         target=feed_worker,
-        daemon=True
+        daemon=True,
+        name="otcfeed-worker"
     )
     worker.start()
 
@@ -420,5 +483,6 @@ if __name__ == "__main__":
         host="0.0.0.0",
         port=PORT,
         debug=False,
-        use_reloader=False
+        use_reloader=False,
+        threaded=True
     )
