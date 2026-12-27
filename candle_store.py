@@ -19,6 +19,7 @@ class CandleStore:
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=30)
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA busy_timeout=30000")
         return db
 
     def _init_db(self):
@@ -42,35 +43,53 @@ class CandleStore:
                 ON candles(symbol, timestamp)
             """)
 
+    @staticmethod
+    def normalize_timestamp(value):
+        value = int(value)
+        if value > 10_000_000_000:
+            value //= 1000
+        return value
+
     def add_candle(
         self, symbol, timestamp, open, high, low, close,
         volume=0, complete=True
     ):
         try:
-            timestamp = int(timestamp)
-            if timestamp > 10_000_000_000:
-                timestamp //= 1000
+            if not symbol:
+                return False
+
+            timestamp = self.normalize_timestamp(timestamp)
 
             o, h, l, c = map(
                 float, (open, high, low, close)
             )
             v = float(volume or 0)
 
+            if timestamp <= 0:
+                return False
+
             if not all(math.isfinite(x) for x in (o, h, l, c, v)):
+                return False
+
+            if min(o, h, l, c) <= 0:
                 return False
 
             if h < max(o, l, c) or l > min(o, h, c):
                 return False
 
-            if timestamp <= 0:
-                return False
-
             with self.lock, self._connect() as db:
                 db.execute("""
-                    INSERT OR REPLACE INTO candles
+                    INSERT INTO candles
                     (symbol, timestamp, open, high, low, close,
                      volume, complete)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(symbol, timestamp) DO UPDATE SET
+                        open=excluded.open,
+                        high=excluded.high,
+                        low=excluded.low,
+                        close=excluded.close,
+                        volume=excluded.volume,
+                        complete=excluded.complete
                 """, (
                     symbol, timestamp, o, h, l, c, v,
                     int(bool(complete))
@@ -83,23 +102,31 @@ class CandleStore:
 
     def add_many(self, symbol, candles):
         saved = 0
+
         for candle in candles:
-            saved += int(self.add_candle(
-                symbol=symbol,
-                timestamp=candle["time"],
-                open=candle["open"],
-                high=candle["high"],
-                low=candle["low"],
-                close=candle["close"],
-                volume=candle.get("volume", 0),
-                complete=candle.get("complete", True)
-            ))
+            try:
+                saved += int(self.add_candle(
+                    symbol=symbol,
+                    timestamp=candle.get(
+                        "timestamp", candle.get("time")
+                    ),
+                    open=candle["open"],
+                    high=candle["high"],
+                    low=candle["low"],
+                    close=candle["close"],
+                    volume=candle.get("volume", 0),
+                    complete=candle.get("complete", True)
+                ))
+            except (KeyError, TypeError):
+                continue
+
         return saved
 
     def get_candles(
         self, symbol, limit=200, completed_only=True
     ):
         limit = max(1, min(int(limit), 5000))
+
         sql = "SELECT * FROM candles WHERE symbol=?"
         args = [symbol]
 
@@ -136,3 +163,10 @@ class CandleStore:
             ).fetchone()
 
         return row["t"]
+
+    def clear_symbol(self, symbol):
+        with self.lock, self._connect() as db:
+            db.execute(
+                "DELETE FROM candles WHERE symbol=?",
+                (symbol,)
+            )
