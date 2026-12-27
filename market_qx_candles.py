@@ -1,5 +1,6 @@
-import json
+import os
 import time
+import json
 import logging
 import threading
 import urllib.request
@@ -25,7 +26,13 @@ ALL_SYMBOLS = [
     "USDJPY_otc",
 ]
 
-POLL_SECONDS = 60
+# 3 symbols x approximately 16 rounds = 48 requests/day
+POLL_SECONDS = max(
+    5400,
+    int(os.getenv("OTCFEED_POLL_SECONDS", "5400"))
+)
+
+MAX_AGE = 180
 
 
 class MultiFeed:
@@ -57,7 +64,6 @@ class MultiFeed:
         }
 
     def fetch(self, symbol):
-
         if symbol not in PUBLIC_SYMBOLS:
             raise RuntimeError(
                 "No keyless public data for " + symbol
@@ -69,26 +75,21 @@ class MultiFeed:
             "limit": 100
         })
 
-        url = BASE_URL + "?" + params
-
         req = urllib.request.Request(
-            url,
+            BASE_URL + "?" + params,
             headers={
                 "User-Agent": "QX-QUANT/1.0",
                 "Accept": "application/json"
             }
         )
 
-        with urllib.request.urlopen(req, timeout=15) as response:
+        with urllib.request.urlopen(req, timeout=20) as response:
             data = json.loads(
                 response.read().decode("utf-8")
             )
 
-        if not isinstance(data, dict):
-            raise RuntimeError("Invalid API response")
-
-        if not data.get("ok"):
-            raise RuntimeError("Public feed returned no data")
+        if not isinstance(data, dict) or not data.get("ok"):
+            raise RuntimeError("Feed returned no valid data")
 
         if data.get("symbol") != symbol:
             raise RuntimeError("Symbol mismatch")
@@ -97,8 +98,13 @@ class MultiFeed:
 
         for c in data.get("candles", []):
             try:
+                timestamp = int(c["time"])
+
+                if timestamp > 10_000_000_000:
+                    timestamp //= 1000
+
                 item = {
-                    "time": int(c["time"]),
+                    "time": timestamp,
                     "open": float(c["open"]),
                     "high": float(c["high"]),
                     "low": float(c["low"]),
@@ -106,40 +112,40 @@ class MultiFeed:
                     "complete": bool(c.get("complete", False))
                 }
 
-                if item["time"] > 10_000_000_000:
-                    item["time"] //= 1000
+                values = [
+                    item["open"], item["high"],
+                    item["low"], item["close"]
+                ]
 
-                if item["time"] <= 0:
+                if timestamp <= 0 or min(values) <= 0:
                     continue
 
-                if min(
-                    item["open"],
-                    item["high"],
-                    item["low"],
-                    item["close"]
-                ) <= 0:
+                if not all(
+                    __import__("math").isfinite(v)
+                    for v in values
+                ):
                     continue
 
                 if item["high"] < max(
-                    item["open"],
-                    item["low"],
-                    item["close"]
+                    item["open"], item["low"], item["close"]
                 ):
                     continue
 
                 if item["low"] > min(
-                    item["open"],
-                    item["high"],
-                    item["close"]
+                    item["open"], item["high"], item["close"]
                 ):
                     continue
 
                 result.append(item)
 
-            except (ValueError, TypeError, KeyError):
+            except (KeyError, TypeError, ValueError):
                 continue
 
         result.sort(key=lambda x: x["time"])
+
+        # Remove duplicate timestamps
+        unique = {c["time"]: c for c in result}
+        result = [unique[t] for t in sorted(unique)]
 
         if not result:
             raise RuntimeError("No valid candles")
@@ -147,12 +153,10 @@ class MultiFeed:
         return result
 
     def scan_once(self):
-
         total_saved = 0
         errors = []
 
         for symbol in self.assets:
-
             if not self.running:
                 break
 
@@ -172,34 +176,50 @@ class MultiFeed:
                 candles = self.fetch(symbol)
 
                 completed = [
-                    c for c in candles
-                    if c["complete"]
+                    c for c in candles if c["complete"]
                 ]
 
                 saved = self.store.add_many(
-                    symbol,
-                    completed
+                    symbol, completed
                 )
 
                 total_saved += saved
 
-                latest = candles[-1]
+                latest = completed[-1] if completed else None
+                age = (
+                    int(time.time()) - latest["time"]
+                    if latest else None
+                )
+
+                fresh = (
+                    latest is not None
+                    and age is not None
+                    and 0 <= age <= MAX_AGE
+                )
 
                 with self.lock:
                     self.symbol_results[symbol] = {
-                        "status": "PUBLIC_PREVIEW",
+                        "status": "CONNECTED" if fresh else "WAIT",
                         "received": len(candles),
                         "saved": saved,
                         "candles": candles,
-                        "last_price": latest["close"],
-                        "last_time": latest["time"],
-                        "reason": "Public candle preview; no live stream"
+                        "last_price": (
+                            latest["close"] if latest else None
+                        ),
+                        "last_time": (
+                            latest["time"] if latest else None
+                        ),
+                        "age_seconds": age,
+                        "reason": (
+                            "Fresh completed candle"
+                            if fresh else
+                            "No fresh completed candle; signal must WAIT"
+                        )
                     }
 
             except Exception as exc:
                 errors.append(symbol + ": " + str(exc))
-
-                log.error("%s: %s", symbol, exc)
+                log.exception("Feed error for %s", symbol)
 
                 with self.lock:
                     self.symbol_results[symbol] = {
@@ -217,29 +237,22 @@ class MultiFeed:
             self.last_update = int(time.time())
             self.last_request = self.last_update
             self.last_saved = total_saved
-
-            if errors:
-                self.last_error = "; ".join(errors)
-            else:
-                self.last_error = None
+            self.last_error = "; ".join(errors) if errors else None
 
             if any(
-                x["status"] == "PUBLIC_PREVIEW"
+                x["status"] == "CONNECTED"
                 for x in self.symbol_results.values()
             ):
-                self.status = "PUBLIC_PREVIEW"
+                self.status = "CONNECTED"
             else:
                 self.status = "WAIT"
 
         return total_saved
 
     def _worker(self):
-
         while self.running:
-
             try:
                 self.scan_once()
-
             except Exception:
                 log.exception("Feed worker failed")
 
@@ -249,7 +262,6 @@ class MultiFeed:
                 time.sleep(1)
 
     def start(self):
-
         if self.running:
             return
 
@@ -260,13 +272,14 @@ class MultiFeed:
             daemon=True,
             name="otc-public-feed"
         )
-
         self.thread.start()
 
-        log.info("Keyless public OTC feed started")
+        log.info(
+            "Keyless OTC feed started; poll=%s seconds",
+            POLL_SECONDS
+        )
 
     def stop(self):
-
         self.running = False
 
         if self.thread and self.thread.is_alive():
@@ -276,7 +289,6 @@ class MultiFeed:
         return self.state()
 
     def state(self):
-
         with self.lock:
             return {
                 "status": self.status,
@@ -291,5 +303,5 @@ class MultiFeed:
                 "retry_after": 0,
                 "symbol_results": dict(self.symbol_results),
                 "otcharts_status": "DISABLED",
-                "data_mode": "KEYLESS_PUBLIC_PREVIEW"
+                "data_mode": "KEYLESS_PUBLIC_CANDLES"
             }
