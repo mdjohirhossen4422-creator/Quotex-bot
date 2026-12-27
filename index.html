@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#080d18">
+<title>QX QUANT Premium</title>
+
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;background:#080d18;color:#eaf1ff;
+ font-family:Arial,sans-serif;padding:16px;
+}
+.app{max-width:520px;margin:auto}
+.header{
+ padding:18px;border:1px solid #24344d;
+ border-radius:18px;background:#101a2b;
+}
+.logo{font-size:25px;font-weight:900;letter-spacing:3px}
+.sub{color:#8fa4c5;font-size:11px;margin-top:6px;letter-spacing:2px}
+.status{margin-top:15px;font-size:12px;color:#f5c76b}
+.card{
+ background:#101a2b;border:1px solid #24344d;
+ border-radius:16px;padding:17px;margin-top:14px;
+}
+.label{font-size:11px;color:#8fa4c5;letter-spacing:1px}
+select{
+ width:100%;padding:15px;margin-top:10px;
+ background:#080f1d;color:white;border:1px solid #344965;
+ border-radius:10px;font-size:16px;
+}
+.signal{
+ text-align:center;padding:25px 10px;
+ border-radius:14px;background:#0a1322;margin-top:15px;
+}
+.signal strong{font-size:38px;display:block;margin:8px}
+.wait{color:#f4c66a}
+.up{color:#35e49a}
+.down{color:#ff647b}
+button{
+ width:100%;border:0;border-radius:12px;
+ padding:17px;background:#d6b45c;color:#111827;
+ font-size:16px;font-weight:900;margin-top:15px;
+}
+button:disabled{opacity:.5}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.stat{
+ background:#0a1322;border-radius:10px;padding:13px;
+}
+.value{font-size:20px;font-weight:bold;margin-top:7px}
+.reason{font-size:13px;color:#a8b8d1;line-height:1.5;margin-top:12px}
+.candle{
+ display:flex;justify-content:space-between;
+ padding:9px 3px;border-bottom:1px solid #26354a;
+ font-size:12px;
+}
+.green{color:#35e49a}
+.red{color:#ff647b}
+.footer{text-align:center;color:#6f819e;font-size:11px;padding:25px}
+</style>
+</head>
+
+<body>
+<div class="app">
+
+ <header class="header">
+  <div class="logo">QX QUANT</div>
+  <div class="sub">PREMIUM AI SIGNAL CENTER · M1 OTC</div>
+  <div class="status" id="connection">● CONNECTING...</div>
+ </header>
+
+ <section class="card">
+  <div class="label">SELECT OTC MARKET</div>
+  <select id="pair">
+   <option value="AUDCHF_otc">AUDCHF OTC</option>
+   <option value="USDBDT_otc">USDBDT OTC</option>
+   <option value="EURUSD_otc">EURUSD OTC</option>
+   <option value="GBPUSD_otc">GBPUSD OTC</option>
+   <option value="USDJPY_otc">USDJPY OTC</option>
+  </select>
+
+  <div class="signal">
+   <div class="label">M1 SIGNAL</div>
+   <strong class="wait" id="signal">WAIT</strong>
+   <div class="label" id="confidence">Awaiting verified data</div>
+  </div>
+
+  <button id="generate">★ GENERATE SIGNAL</button>
+  <div class="reason" id="reason">Waiting for market data...</div>
+ </section>
+
+ <section class="card">
+  <div class="grid">
+   <div class="stat">
+    <div class="label">CANDLES</div>
+    <div class="value" id="count">0</div>
+   </div>
+   <div class="stat">
+    <div class="label">LAST PRICE</div>
+    <div class="value" id="price">--</div>
+   </div>
+   <div class="stat">
+    <div class="label">DATA AGE</div>
+    <div class="value" id="age">--</div>
+   </div>
+   <div class="stat">
+    <div class="label">NEXT M1 CLOSE</div>
+    <div class="value" id="timer">--</div>
+   </div>
+  </div>
+ </section>
+
+ <section class="card">
+  <div class="label">COMPLETED M1 CANDLES</div>
+  <div id="candles" class="reason">Loading candles...</div>
+ </section>
+
+ <div class="footer">
+  QX QUANT · SIGNAL ONLY · NO AUTO TRADING<br>
+  Market data may be delayed. Always verify before trading.
+ </div>
+</div>
+
+<script>
+const API = "";
+const pair = document.getElementById("pair");
+
+let busy = false;
+
+function setSignal(name, confidence, reason){
+ const el = document.getElementById("signal");
+ el.textContent = name || "WAIT";
+ el.className = name === "UP" ? "up" :
+                name === "DOWN" ? "down" : "wait";
+ document.getElementById("confidence").textContent =
+   confidence != null ? "Confidence: " + confidence + "%" : "No confirmed signal";
+ document.getElementById("reason").textContent =
+   reason || "Waiting for confirmation";
+}
+
+async function getJSON(url){
+ const response = await fetch(url,{cache:"no-store"});
+ if(!response.ok) throw new Error("HTTP " + response.status);
+ return await response.json();
+}
+
+async function loadCandles(){
+ const symbol = pair.value;
+ try{
+  const data = await getJSON(
+   API + "/api/candles?symbol=" + encodeURIComponent(symbol) + "&limit=100"
+  );
+
+  const rows = data.candles || [];
+  document.getElementById("count").textContent =
+   data.count ?? rows.length;
+
+  const latest = rows.length ? rows[rows.length-1] : null;
+
+  document.getElementById("price").textContent =
+   latest ? Number(latest.close).toFixed(5) : "--";
+
+  if(latest){
+   const age = Math.max(0,Math.floor(Date.now()/1000-latest.timestamp));
+   document.getElementById("age").textContent = age + "s";
+  }else{
+   document.getElementById("age").textContent = "--";
+  }
+
+  const container = document.getElementById("candles");
+
+  if(!rows.length){
+   container.textContent = "No completed candles available.";
+   return;
+  }
+
+  container.innerHTML = rows.slice(-12).reverse().map(c=>{
+   const up = Number(c.close) >= Number(c.open);
+   const cls = up ? "green" : "red";
+   const direction = up ? "UP" : "DOWN";
+   const date = new Date(Number(c.timestamp)*1000);
+   return `<div class="candle">
+    <span>${date.toLocaleTimeString()}</span>
+    <span class="${cls}">${direction}</span>
+    <span>${Number(c.close).toFixed(5)}</span>
+   </div>`;
+  }).join("");
+
+ }catch(error){
+  document.getElementById("candles").textContent =
+   "Candle loading failed: " + error.message;
+ }
+}
+
+async function loadSignal(){
+ if(busy) return;
+ busy = true;
+
+ try{
+  const data = await getJSON(
+   API + "/api/signal?symbol=" + encodeURIComponent(pair.value)
+  );
+
+  setSignal(
+   data.signal || "WAIT",
+   data.confidence,
+   data.reason || "Analysis completed"
+  );
+
+ }catch(error){
+  setSignal("WAIT",null,"Signal API error: " + error.message);
+ }finally{
+  busy = false;
+ }
+}
+
+async function loadState(){
+ try{
+  const data = await getJSON(API + "/api/state");
+  const status = data.connection || data.status || "UNKNOWN";
+
+  document.getElementById("connection").textContent =
+   "● " + String(status).toUpperCase();
+
+ }catch(error){
+  document.getElementById("connection").textContent =
+   "● CONNECTION ERROR";
+ }
+}
+
+async function refresh(){
+ await loadState();
+ await loadCandles();
+}
+
+document.getElementById("generate").addEventListener("click",async()=>{
+ const button = document.getElementById("generate");
+ button.disabled = true;
+ button.textContent = "ANALYZING...";
+ await loadSignal();
+ button.disabled = false;
+ button.textContent = "★ GENERATE SIGNAL";
+});
+
+pair.addEventListener("change",async()=>{
+ setSignal("WAIT",null,"Checking selected market...");
+ await refresh();
+ await loadSignal();
+});
+
+function updateTimer(){
+ const now = Math.floor(Date.now()/1000);
+ const remaining = 60 - (now % 60);
+ document.getElementById("timer").textContent =
+  "00:" + String(remaining).padStart(2,"0");
+}
+
+refresh();
+loadSignal();
+setInterval(refresh,15000);
+setInterval(updateTimer,1000);
+updateTimer();
+</script>
+</body>
+</html>
